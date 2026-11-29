@@ -474,8 +474,11 @@ def test_update_market_advances_past_a_us_holiday_open_abroad(harness):
     cursors = []
     monkeypatch.setattr(ohlc_db, "publish_status", lambda market, last, *a, **k: cursors.append(last))
     published = {}
-    monkeypatch.setattr(ohlc_db, "append_rows",
-                        lambda df, market: published.setdefault("days", set(df["Date"])) or [date.today().year])
+
+    def append(df, market):
+        published["days"] = set(df["Date"])
+        return [date.today().year]
+    monkeypatch.setattr(ohlc_db, "append_rows", append)
     oc.update_market("us", tickers=tickers, upload=True)
     assert cursors == [d2]
     assert hol not in published["days"] and {d0, d2} <= published["days"]   # 휴장일 행은 게시 전에 빠진다
