@@ -1623,6 +1623,17 @@ def update_market(
         logger.warning("sparse_session_excluded")
         if new_df.empty:
             raise CollectionIncompleteError("empty_unverified", tickers)
+    if market == "us":
+        # 미국 휴장일에 해외 상장 종목만 있는 행 — 커서 판정은 휴장일로 넘겼으니 게시 전에 뺀다.
+        # (save_year 도 빼지만, 그 전에 시총 보강이 헛돌고 새해 첫 행이면 빈 연도 업로드가 실패한다.)
+        kept, dropped = ohlc_db.drop_foreign_calendar_rows(new_df)
+        if not dropped.empty:
+            attrs = dict(new_df.attrs)
+            new_df = kept.reset_index(drop=True)
+            new_df.attrs.update(attrs)
+            logger.warning("foreign_calendar_rows_excluded")
+            if new_df.empty:
+                raise CollectionIncompleteError("empty_unverified", tickers)
     ohlc_db.validate_price_basis(new_df, market)
     # 배당·분할이 관측된 종목 — 게시가 끝난 뒤 rebase_action_tickers 가 전체 이력을
     # 다시 받아 교체한다(DM-04). attrs 는 아래 보강·저장에서 사라지므로 여기서 잡는다.

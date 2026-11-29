@@ -473,8 +473,12 @@ def test_update_market_advances_past_a_us_holiday_open_abroad(harness):
     monkeypatch.setattr(oc, "fetch_ohlc_range", lambda *a, **k: (rows, []))
     cursors = []
     monkeypatch.setattr(ohlc_db, "publish_status", lambda market, last, *a, **k: cursors.append(last))
+    published = {}
+    monkeypatch.setattr(ohlc_db, "append_rows",
+                        lambda df, market: published.setdefault("days", set(df["Date"])) or [date.today().year])
     oc.update_market("us", tickers=tickers, upload=True)
-    assert cursors == [d2] and calls["append"] == 1
+    assert cursors == [d2]
+    assert hol not in published["days"] and {d0, d2} <= published["days"]   # 휴장일 행은 게시 전에 빠진다
 
 # ── 공급이 멈춘 종목이 커서를 묶지 않는다 (2026-10-01: XCN-USD 로 크립토 커서 나흘 정체) ──
 def test_a_ticker_the_provider_stopped_does_not_pin_the_cursor(caplog):
