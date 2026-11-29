@@ -434,6 +434,55 @@ def test_sparse_session_detection_counts_tickers_not_rows():
 
 
 
+
+# ── 미국 휴장일에 해외 상장 종목만 있는 날은 결손이 아니다 (2026-11-29: 추수감사절 11-26) ──
+# TSX 는 미국 추수감사절에 열려 있어 .TO 종목만 11-26 봉을 받는다. 그 날짜가 "대부분 종목에 없는
+# 날" 로 잡혀 커서가 11-25 에 7일 동안 묶였고, 하류 소비자가 가격 원천을 STALE 로 판정했다.
+def _holiday_frame():
+    d0, hol, d2 = (date.today() - timedelta(days=n) for n in (3, 2, 1))
+    by = {f"T{i:03}": [d0, d2] for i in range(20)}
+    by["XAA.TO"] = [d0, hol, d2]
+    by["XBB.TO"] = [d0, hol, d2]
+    return _coverage_frame(by), list(by), (d0, hol, d2)
+
+
+def test_a_date_only_foreign_listings_traded_is_a_us_holiday_not_a_sparse_session():
+    frame, _, (_, hol, _) = _holiday_frame()
+    assert oc.sparse_session_dates(frame, market="us") == []
+    assert oc.sparse_session_dates(frame) == [hol]          # 시장을 모르면 예전 판정 그대로
+
+
+def test_a_us_holiday_open_abroad_does_not_hold_the_cursor():
+    frame, tickers, (d0, _, d2) = _holiday_frame()
+    assert oc._incremental_cursor(frame, tickers, [], d0, "us") == d2
+
+
+def test_a_genuinely_sparse_us_date_still_holds_the_cursor_with_foreign_listings_present():
+    d0, thin, d2 = (date.today() - timedelta(days=n) for n in (3, 2, 1))
+    by = {f"T{i:03}": ([d0, d2] if i else [d0, thin, d2]) for i in range(20)}   # 미국 종목 1개만 그날 봉
+    by["XAA.TO"] = [d0, thin, d2]
+    assert oc._incremental_cursor(_coverage_frame(by), list(by), [], d0, "us") == d0
+
+
+def test_update_market_advances_past_a_us_holiday_open_abroad(harness):
+    calls, monkeypatch = harness
+    frame, tickers, (d0, hol, d2) = _holiday_frame()
+    rows = frame.assign(Open=1.0, High=1.0, Low=1.0, Close=1.0, Volume=1.0)
+    monkeypatch.setattr(ohlc_db, "load_status", lambda: {"us": {"last_updated": str(d0)}})
+    monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "ok")
+    monkeypatch.setattr(oc, "fetch_ohlc_range", lambda *a, **k: (rows, []))
+    cursors = []
+    monkeypatch.setattr(ohlc_db, "publish_status", lambda market, last, *a, **k: cursors.append(last))
+    published = {}
+
+    def append(df, market):
+        published["days"] = set(df["Date"])
+        return [date.today().year]
+    monkeypatch.setattr(ohlc_db, "append_rows", append)
+    oc.update_market("us", tickers=tickers, upload=True)
+    assert cursors == [d2]
+    assert hol not in published["days"] and {d0, d2} <= published["days"]   # 휴장일 행은 게시 전에 빠진다
+
 # ── 공급이 멈춘 종목이 커서를 묶지 않는다 (2026-10-01: XCN-USD 로 크립토 커서 나흘 정체) ──
 def test_a_ticker_the_provider_stopped_does_not_pin_the_cursor(caplog):
     days = [date(2026, 9, 21) + timedelta(days=n) for n in range(11)]      # 09-21 ~ 10-01

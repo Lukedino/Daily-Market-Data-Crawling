@@ -1287,8 +1287,14 @@ STALE_TICKER_DAYS = 3
 
 
 def sparse_session_dates(frame: pd.DataFrame,
-                         min_pct: float = SPARSE_SESSION_MIN_PCT) -> list:
-    """대부분 종목에 없는 날짜 목록. 커서 상한과 게시 제외가 같은 판정을 쓴다."""
+                         min_pct: float = SPARSE_SESSION_MIN_PCT,
+                         market: Optional[str] = None) -> list:
+    """대부분 종목에 없는 날짜 목록. 커서 상한과 게시 제외가 같은 판정을 쓴다.
+
+    market="us" 면 미국 상장(접미사 없는) 종목이 하나도 없는 날짜는 빼고 본다 — 미국
+    휴장일에 해외 거래소(.TO 등)만 열린 날이라 결손이 아니다. 그 행은 save_year 의
+    drop_foreign_calendar_rows 가 게시에서 뺀다(2026-11-26 추수감사절: TSX 개장으로
+    .TO 종목만 봉이 생겨 커서가 11-25 에 7일 묶였다)."""
     if frame.empty or "Date" not in frame.columns:
         return []
     days = pd.to_datetime(frame["Date"], errors="coerce").dt.date
@@ -1297,7 +1303,12 @@ def sparse_session_dates(frame: pd.DataFrame,
         return []
     counts = frame.assign(_day=days).groupby("_day")["Ticker"].nunique()
     floor = universe * min_pct / 100.0
-    return sorted(day for day, seen in counts.items() if seen < floor)
+    sparse = sorted(day for day, seen in counts.items() if seen < floor)
+    if market == "us" and sparse:
+        foreign = frame["Ticker"].astype(str).str.strip().str.upper().str.contains(_EXCHANGE_SUFFIX_RE)
+        domestic_days = set(days[~foreign])
+        sparse = [day for day in sparse if day in domestic_days]
+    return sparse
 
 
 def _incremental_cursor(frame: pd.DataFrame, tickers: list[str], failed: list[str],
@@ -1380,7 +1391,7 @@ def _incremental_cursor(frame: pd.DataFrame, tickers: list[str], failed: list[st
     # 창이 1주라 포기한 결손 날짜가 매일 창 안에 남는데, 그때마다 붙잡으면 커서가
     # 그 자리에 영영 멈춘다. 그 날짜는 공급자가 채워 주면 병합으로 들어오고,
     # 여전히 희소하면 게시에서만 빠진다(sparse_session_excluded).
-    sparse = [day for day in sparse_session_dates(frame) if last_date < day <= cursor]
+    sparse = [day for day in sparse_session_dates(frame, market=market) if last_date < day <= cursor]
     if sparse:
         if (date.today() - last_date).days <= MAX_CURSOR_HOLD_DAYS:
             logger.warning("cursor_held_for_sparse_session")
@@ -1603,7 +1614,7 @@ def update_market(
     # 커서가 멈춰 선 그 날짜를 게시하면 일자별 커버리지 연속성 게이트가 막는다
     # (그 게이트는 제대로 동작하는 것이다 — 12% 짜리 날짜를 파일에 넣지 않는다).
     # 커서 판정과 같은 기준으로 그 날짜 행만 빼고 나머지는 정상 게시한다.
-    sparse = set(sparse_session_dates(new_df))
+    sparse = set(sparse_session_dates(new_df, market=market))
     if sparse:
         keep = ~pd.to_datetime(new_df["Date"], errors="coerce").dt.date.isin(sparse)
         attrs = dict(new_df.attrs)          # 불리언 색인은 attrs 를 잃는다 —
@@ -1612,6 +1623,17 @@ def update_market(
         logger.warning("sparse_session_excluded")
         if new_df.empty:
             raise CollectionIncompleteError("empty_unverified", tickers)
+    if market == "us":
+        # 미국 휴장일에 해외 상장 종목만 있는 행 — 커서 판정은 휴장일로 넘겼으니 게시 전에 뺀다.
+        # (save_year 도 빼지만, 그 전에 시총 보강이 헛돌고 새해 첫 행이면 빈 연도 업로드가 실패한다.)
+        kept, dropped = ohlc_db.drop_foreign_calendar_rows(new_df)
+        if not dropped.empty:
+            attrs = dict(new_df.attrs)
+            new_df = kept.reset_index(drop=True)
+            new_df.attrs.update(attrs)
+            logger.warning("foreign_calendar_rows_excluded")
+            if new_df.empty:
+                raise CollectionIncompleteError("empty_unverified", tickers)
     ohlc_db.validate_price_basis(new_df, market)
     # 배당·분할이 관측된 종목 — 게시가 끝난 뒤 rebase_action_tickers 가 전체 이력을
     # 다시 받아 교체한다(DM-04). attrs 는 아래 보강·저장에서 사라지므로 여기서 잡는다.
