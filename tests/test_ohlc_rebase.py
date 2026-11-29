@@ -183,7 +183,7 @@ def test_update_market_returns_the_action_tickers_it_observed(tmp_path, monkeypa
     monkeypatch.setattr(db, "upload_years", lambda *a, **k: [])
     monkeypatch.setattr(db, "publish_status", lambda *a, **k: None)
     monkeypatch.setattr(oc, "_incremental_cursor", lambda *a, **k: date.today())
-    monkeypatch.setattr(oc, "sparse_session_dates", lambda df: [])
+    monkeypatch.setattr(oc, "sparse_session_dates", lambda df, **k: [])
     assert oc.update_market("us", upload=True) == ["BBB"]
 
 
