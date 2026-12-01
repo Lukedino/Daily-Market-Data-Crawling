@@ -238,6 +238,13 @@ def _fetch_report(dart, code: str, year: int, reprt_code: str):
     return df
 
 
+def _kst_now():
+    """장 전 판정용 현재 KST 시각(테스트에서 교체)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Asia/Seoul"))
+
+
 def _load_verified_universe(top_n, snap, *, upload, uploader=None):
     """연도 기준본 전체 확인 → 유효 시총 날짜 → 동일 원천 최신 날짜 대조."""
     from datetime import timedelta
@@ -272,8 +279,20 @@ def _load_verified_universe(top_n, snap, *, upload, uploader=None):
             live = build_universe(observed, top_n)
             # 주말·휴장일 스냅숏은 시총이 전부 비어 있다(2026-11-01 일요일 실측). 기준본 뒤로
             # 거래일이 없을 때만 기준본이 최신 세션이므로 그대로 쓴다.
-            if live.empty and not krx_calendar.trading_days(source_date + timedelta(days=1), observed_date):
-                return universe
+            if live.empty:
+                if not krx_calendar.trading_days(source_date + timedelta(days=1), observed_date):
+                    return universe
+                # 평일 장 전 스냅숏도 시총이 전부 비어 있다(2026-12-01 10:34 KST, 04시판 2,880행 Marcap·
+                # Volume 0건 — 15:24 에 마감값으로 갱신). 기준본 뒤 거래일이 아직 열리지 않은 오늘 하루뿐이고
+                # 기준본 마지막 날이 시총까지 있는 세션일 때만 그 세션을 최신으로 본다.
+                # 장 마감(15:30 KST) 뒤의 빈 스냅숏은 장 전이 아니라 상류 갱신 실패다 — 종전대로 거절.
+                now = _kst_now()
+                pre_open = (observed_date == snap == now.date() and now.hour * 60 + now.minute < 15 * 60 + 30
+                            and latest_known == source_date
+                            and not krx_calendar.trading_days(source_date + timedelta(days=1),
+                                                              observed_date - timedelta(days=1)))
+                if pre_open:
+                    return universe
             universe = live
             source_date = universe.attrs.get("source_date")
             if universe.empty or source_date != observed_date or source_date > snap:
