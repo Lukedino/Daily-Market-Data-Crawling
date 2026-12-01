@@ -1,5 +1,6 @@
 """실제 임시 Parquet와 가짜 Drive로 재무 손실·거짓 성공 경계를 고정한다."""
-from datetime import date
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pandas as pd
@@ -10,6 +11,8 @@ import pytest
 from data import financials_db as db
 from data import financials_collector as fc
 from data import kr_financials_collector as kr
+
+KST = ZoneInfo("Asia/Seoul")
 
 
 def financial(ticker="AAPL", year=2026, value=10):
@@ -252,6 +255,8 @@ def setup_kr(monkeypatch, frame=None, states=None, observed=date(2026, 9, 22)):
     monkeypatch.setattr(kr_db, "load_year", lambda y, strict=False: frame if y == 2026 else frame.iloc[:0])
     monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: marcap(), raising=False)
     monkeypatch.setattr(kr_collector, "snapshot_source_date", lambda f: observed, raising=False)
+    # 정규 월간 실행 시각(관측일 10:34 KST) — 장 전 판정에 쓰인다.
+    monkeypatch.setattr(kr, "_kst_now", lambda: datetime.combine(observed, time(10, 34), KST))
 
 
 def test_ohlc_only_latest_day_does_not_hide_valid_snapshot():
@@ -321,6 +326,82 @@ def test_closed_day_snapshot_does_not_excuse_missed_session(monkeypatch):
     monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 11, 1)))
     with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
         kr._load_verified_universe(1000, date(2026, 11, 1), upload=False)
+
+
+def test_pre_open_snapshot_keeps_baseline_of_previous_session(monkeypatch):
+    # 평일 아침 실행은 장 전 스냅숏(시총 전부 빈 값)을 본다 — 월요일 기준본이 최신 마감 세션이다
+    # (2026-12-01 화요일 10:34 KST universe_unverified).
+    from data import kr_collector
+    setup_kr(monkeypatch, marcap(date(2026, 11, 30)), observed=date(2026, 12, 1))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 12, 1)))
+    universe = kr._load_verified_universe(1000, date(2026, 12, 1), upload=False)
+    assert universe.attrs["source_date"] == date(2026, 11, 30)
+
+
+def test_pre_open_snapshot_after_weekend_keeps_friday_baseline(monkeypatch):
+    from data import kr_collector
+    setup_kr(monkeypatch, marcap(date(2026, 11, 27)), observed=date(2026, 11, 30))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 11, 30)))
+    universe = kr._load_verified_universe(1000, date(2026, 11, 30), upload=False)
+    assert universe.attrs["source_date"] == date(2026, 11, 27)
+
+
+def test_pre_open_snapshot_does_not_excuse_missed_session(monkeypatch):
+    # 기준본이 금요일에 멈춰 있는데 화요일 장 전이면 월요일 세션을 놓친 것이다.
+    from data import kr_collector
+    setup_kr(monkeypatch, marcap(date(2026, 11, 27)), observed=date(2026, 12, 1))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 12, 1)))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2026, 12, 1), upload=False)
+
+
+def test_empty_snapshot_of_a_past_trading_day_is_unverified(monkeypatch):
+    # 시총이 빈 스냅숏이 오늘이 아닌 지난 거래일 것이면 장 전이 아니라 원천 이상이다.
+    from data import kr_collector
+    setup_kr(monkeypatch, marcap(date(2026, 11, 30)), observed=date(2026, 12, 1))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 12, 1)))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2026, 12, 2), upload=False)
+
+
+def test_pre_open_snapshot_with_fallback_tail_is_unverified(monkeypatch):
+    # 기준본 마지막 날이 폴백(시총 결측)이면 그 세션을 증명할 원천이 없다 — 장 전 스냅숏도 마찬가지.
+    from data import kr_collector
+    setup_kr(monkeypatch, fallback_tail(date(2026, 11, 27), date(2026, 11, 30)), observed=date(2026, 12, 1))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 12, 1)))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2026, 12, 1), upload=False)
+
+
+def test_empty_snapshot_after_close_is_unverified(monkeypatch):
+    # 15:30 뒤에도 비어 있으면 상류 마감 갱신 실패다 — 끝난 세션을 전날 기준본으로 덮지 않는다.
+    from data import kr_collector
+    setup_kr(monkeypatch, marcap(date(2026, 11, 30)), observed=date(2026, 12, 1))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 12, 1)))
+    monkeypatch.setattr(kr, "_kst_now", lambda: datetime(2026, 12, 1, 15, 30, tzinfo=KST))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2026, 12, 1), upload=False)
+
+
+def test_pre_open_snapshot_with_fallback_on_a_closed_day_is_unverified(monkeypatch):
+    # 거래일 조건만으로는 못 걸러지는 경우 — 기준본 마지막 날(토요일)에 시총이 없으면 거절한다.
+    from data import kr_collector
+    setup_kr(monkeypatch, fallback_tail(date(2026, 11, 27), date(2026, 11, 28)), observed=date(2026, 11, 30))
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(date(2026, 11, 30)))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2026, 11, 30), upload=False)
+
+
+def test_pre_open_snapshot_after_holidays_keeps_last_session(monkeypatch):
+    # 연휴(2026-10-03~05, KRX 달력 기준) 다음 날 장 전 — 연휴 전 마지막 세션(10-02)이 최신이다.
+    from data import kr_collector, krx_calendar
+    day = date(2026, 10, 6)
+    last = max(krx_calendar.trading_days(date(2026, 9, 20), day - timedelta(days=1)))
+    assert (day - last).days > 1
+    setup_kr(monkeypatch, marcap(last), observed=day)
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: closed_day_snapshot(day))
+    universe = kr._load_verified_universe(1000, day, upload=False)
+    assert universe.attrs["source_date"] == last
 
 
 def test_live_snapshot_rows_must_match_its_source_date(monkeypatch):
