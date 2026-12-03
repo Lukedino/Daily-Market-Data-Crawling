@@ -168,7 +168,7 @@ Market | MarketId | Rank | Date
 2. `last_date` 확인 → 어제까지 누락된 영업일 계산
 3. 누락 세션은 원천 캐시의 그날 최종본(`collect_session`)으로 채워 바로 업로드하고, 못 채운 날부터 yfinance backfill 실행
    — 메울 수 없는 날이 생기면 kr-daily 가 매일 실패하고 공식 정정도 돌지 않는다. 그때는 수동 `kr-backfill`/`kr-settle` 이 복구 절차다
-4. FDR StockListing으로 오늘 스냅샷 수집 — 0건이거나 **원천 typed 실패**(404·빈 응답·날짜 불일치, 2026-09-26)면 저장본과 종목별 대조를 통과한 행만 받는 **검증된 yfinance 전량 폴백**
+4. FDR StockListing으로 오늘 스냅샷 수집 — 0건이거나 **원천 typed 실패**(404·빈 응답·날짜 불일치, 2026-09-26 · 장 전 파일(`kr_snapshot_invalid`), 2026-12-03)면 저장본과 종목별 대조를 통과한 행만 받는 **검증된 yfinance 전량 폴백**
 5. Drive에 업로드
 
 > 4번이 폴백까지 0건이면 `sys.exit(1)`(원천 typed 실패였으면 같은 오류 코드로 raise)로 끝난다 — 조용히 넘어가면 하류가 하루 늦은

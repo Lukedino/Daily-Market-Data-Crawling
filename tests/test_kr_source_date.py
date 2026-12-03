@@ -80,7 +80,6 @@ def test_closed_day_file_is_not_a_session():
     assert caught.value.code == "kr_snapshot_invalid"
 
 
-
 def premarket(day="2026-09-18"):
     """원천 캐시가 장 전에 올리는 그날 파일 모양 — 가격 칸 '-', 시총·거래량 빈칸."""
     frame = snapshot(day)
@@ -112,9 +111,43 @@ def test_stray_non_numeric_price_is_rejected_even_when_marcap_is_present(monkeyp
 
 
 def test_premarket_file_is_not_a_past_session_either():
-    get, calls, responses = source(premarket())
+    _, _, responses = source(premarket())
     with pytest.raises(kc.KrCollectionError, match="kr_snapshot_invalid"):
         kc.read_krx_session(date(2026, 9, 18), request_get=lambda url, **kwargs: responses[1])
+
+
+def _marcap_share(filled, total=100):
+    frame = pd.concat([snapshot()] * (total // 3 + 1), ignore_index=True).iloc[:total].copy()
+    frame["Code"] = [f"{i:06d}" for i in range(total)]
+    frame["Marcap"] = [1000.0] * filled + [float("nan")] * (total - filled)
+    frame.attrs = snapshot().attrs
+    return frame
+
+
+@pytest.mark.parametrize("filled, ok", [(89, False), (90, True), (91, True)])
+def test_marcap_share_boundary_is_ninety_percent(monkeypatch, filled, ok):
+    frame = _marcap_share(filled)
+    monkeypatch.setattr(kc, "read_krx_snapshot", lambda: frame)
+    if ok:
+        assert len(kc.collect_daily()) == 100
+    else:
+        with pytest.raises(kc.KrCollectionError, match="kr_snapshot_invalid"):
+            kc.collect_daily()
+
+
+def test_save_failure_carries_a_public_code(monkeypatch, tmp_path):
+    # 12-03 처럼 변환이 터져도 공개 로그에 원인 코드가 남아야 한다 — 메시지는 예외 종류명뿐.
+    from data import execution_safety
+    monkeypatch.setattr(kr_db, "_LOCAL_ROOT", tmp_path)
+    frame = kc._normalized_snapshot(snapshot())
+    frame["Close"] = frame["Close"].astype(object)
+    frame.loc[0, "Close"] = "-"
+    with pytest.raises(kr_db.KrStateError) as caught:
+        kr_db.save_year(frame, 2026, allow_gap=True)
+    assert caught.value.code == "kr_save_failed"
+    assert caught.value.code in execution_safety._ERROR_CODES
+    assert str(caught.value) == "marcap-2026 save failed: ArrowInvalid"
+    assert not list(tmp_path.glob("*.parquet"))
 
 
 def test_finished_session_with_missing_values_still_passes(monkeypatch):
