@@ -62,6 +62,20 @@ class KrStateError(RuntimeError):
     """A KR baseline or candidate cannot be safely merged or published."""
 
 
+# 저장·읽기 실패는 예외 종류명만 메시지에 싣고(데이터·경로 없음) 고정 코드를 단다.
+# 코드가 없으면 공개 로그가 원인 없는 operation_failed 한 줄이 된다(2026-12-03 ArrowInvalid).
+class KrReadError(KrStateError):
+    code = "kr_read_failed"
+
+
+class KrSaveError(KrStateError):
+    code = "kr_save_failed"
+
+
+class KrStatusSaveError(KrStateError):
+    code = "kr_status_save_failed"
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 날짜별 종목 범위 게이트 (2026-10-10)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -193,7 +207,7 @@ def _read_year_path(path: Path, year: int) -> pd.DataFrame:
             raise KrStateError("kr_baseline_schema_invalid")
         return _validated_frame(frame, year)
     except Exception as error:
-        raise KrStateError(f"marcap-{year} read failed: {type(error).__name__}") from None
+        raise KrReadError(f"marcap-{year} read failed: {type(error).__name__}") from None
 
 
 def load_year(year: int, *, strict=False) -> pd.DataFrame:
@@ -359,7 +373,7 @@ def save_year(df: pd.DataFrame, year: int, *, ohlc_only=False, allow_gap=False,
         os.replace(temporary, path)
         temporary = None
     except Exception as error:
-        raise KrStateError(f"marcap-{year} save failed: {type(error).__name__}") from None
+        raise KrSaveError(f"marcap-{year} save failed: {type(error).__name__}") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -458,7 +472,7 @@ def save_status(last_date: date, trading_days: int):
         temporary = None
         logger.info(f"[KrDB] status 저장: last={last_date}, days={trading_days}")
     except Exception as e:
-        raise KrStateError(f"KR status save failed: {type(e).__name__}") from None
+        raise KrStatusSaveError(f"KR status save failed: {type(e).__name__}") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

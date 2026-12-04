@@ -80,6 +80,84 @@ def test_closed_day_file_is_not_a_session():
     assert caught.value.code == "kr_snapshot_invalid"
 
 
+def premarket(day="2026-09-18"):
+    """원천 캐시가 장 전에 올리는 그날 파일 모양 — 가격 칸 '-', 시총·거래량 빈칸."""
+    frame = snapshot(day)
+    for column in ("Open", "High", "Low", "Volume", "Marcap"):
+        frame[column] = float("nan")
+    frame["Close"] = "-"
+    return frame
+
+
+def test_premarket_file_selected_for_today_is_a_typed_failure_not_a_save_crash(monkeypatch):
+    # 2026-12-03: 마감 뒤 원천 갱신이 없어 23:00 에 장 전 파일을 받았다. 종목 수 게이트는 통과하고
+    # 저장 단계에서 '-' 가 ArrowInvalid 로 터져 원인 코드 없이 끝났다 → 폴백 가능한 typed 오류여야 한다.
+    get, calls, _ = source(premarket())
+    raw = kc.read_krx_snapshot(request_get=get)        # CSV 왕복 그대로(문자열 '-' 포함) — 재무 경로용으론 통과
+    assert len(calls) == 2 and raw["Close"].eq("-").all()
+    monkeypatch.setattr(kc, "read_krx_snapshot", lambda: raw)
+    with pytest.raises(kc.KrCollectionError) as caught:
+        kc.collect_daily()
+    assert caught.value.code == "kr_snapshot_invalid"
+
+
+def test_stray_non_numeric_price_is_rejected_even_when_marcap_is_present(monkeypatch):
+    frame = snapshot()
+    frame["Close"] = frame["Close"].astype(object)
+    frame.loc[0, "Close"] = "-"
+    monkeypatch.setattr(kc, "read_krx_snapshot", lambda: frame)
+    with pytest.raises(kc.KrCollectionError, match="kr_snapshot_invalid"):
+        kc.collect_daily()
+
+
+def test_premarket_file_is_not_a_past_session_either():
+    _, _, responses = source(premarket())
+    with pytest.raises(kc.KrCollectionError, match="kr_snapshot_invalid"):
+        kc.read_krx_session(date(2026, 9, 18), request_get=lambda url, **kwargs: responses[1])
+
+
+def _marcap_share(filled, total=100):
+    frame = pd.concat([snapshot()] * (total // 3 + 1), ignore_index=True).iloc[:total].copy()
+    frame["Code"] = [f"{i:06d}" for i in range(total)]
+    frame["Marcap"] = [1000.0] * filled + [float("nan")] * (total - filled)
+    frame.attrs = snapshot().attrs
+    return frame
+
+
+@pytest.mark.parametrize("filled, ok", [(89, False), (90, True), (91, True)])
+def test_marcap_share_boundary_is_ninety_percent(monkeypatch, filled, ok):
+    frame = _marcap_share(filled)
+    monkeypatch.setattr(kc, "read_krx_snapshot", lambda: frame)
+    if ok:
+        assert len(kc.collect_daily()) == 100
+    else:
+        with pytest.raises(kc.KrCollectionError, match="kr_snapshot_invalid"):
+            kc.collect_daily()
+
+
+def test_save_failure_carries_a_public_code(monkeypatch, tmp_path):
+    # 12-03 처럼 변환이 터져도 공개 로그에 원인 코드가 남아야 한다 — 메시지는 예외 종류명뿐.
+    from data import execution_safety
+    monkeypatch.setattr(kr_db, "_LOCAL_ROOT", tmp_path)
+    frame = kc._normalized_snapshot(snapshot())
+    frame["Close"] = frame["Close"].astype(object)
+    frame.loc[0, "Close"] = "-"
+    with pytest.raises(kr_db.KrStateError) as caught:
+        kr_db.save_year(frame, 2026, allow_gap=True)
+    assert caught.value.code == "kr_save_failed"
+    assert caught.value.code in execution_safety._ERROR_CODES
+    assert str(caught.value) == "marcap-2026 save failed: ArrowInvalid"
+    assert not list(tmp_path.glob("*.parquet"))
+
+
+def test_finished_session_with_missing_values_still_passes(monkeypatch):
+    # 빈칸(NaN)은 숫자 변환 실패가 아니다 — 거래정지 종목 등. 시총 90% 기준만 적용한다.
+    frame = snapshot()
+    frame.loc[0, "Volume"] = float("nan")
+    monkeypatch.setattr(kc, "read_krx_snapshot", lambda: frame)
+    assert len(kc.collect_daily()) == 3
+
+
 @pytest.mark.parametrize("day", ["20260999", "2026-09-18", None, 20260918, ""])
 def test_unknown_source_date_never_fetches_csv_or_becomes_today(day):
     get, calls, responses = source(day=day)

@@ -133,6 +133,27 @@ def _read_cached_session(get, source_day: date, headers: dict) -> pd.DataFrame:
     return frame
 
 
+_SESSION_VALUE_COLS = ("Open", "High", "Low", "Close", "Volume", "Marcap")
+
+
+def _require_session_values(frame: pd.DataFrame) -> None:
+    """장 전·휴장 파일(값이 빈 스냅숏)이 아닌지 본다 — 장중본은 걸러내지 못한다(공식 정정이 다음 날 고침).
+
+    시총이 0보다 큰 행이 90% 이상이고 가격·거래량·시총 칸의 값이 전부 숫자여야 한다.
+
+    원천 캐시는 장 전에 그날 파일을 먼저 올린다(종목·상장주식수만, 가격 칸 '-'·시총 빈칸).
+    2026-12-03 은 장 마감 뒤 갱신이 없어 23:00 kr-daily 가 이 장 전 파일을 받았고, 종목 수
+    게이트(2,880/2,879)는 통과한 뒤 parquet 변환에서 '-' 로 ArrowInvalid → 원인 코드 없는
+    operation_failed 로 끝났다. 여기서 typed 오류로 바꿔 검증 폴백 경로로 보낸다.
+    """
+    if (pd.to_numeric(frame["Marcap"], errors="coerce") > 0).mean() < 0.9:
+        raise KrCollectionError("kr_snapshot_invalid")
+    for column in _SESSION_VALUE_COLS:
+        values = frame[column]
+        if (pd.to_numeric(values, errors="coerce").isna() & values.notna()).any():
+            raise KrCollectionError("kr_snapshot_invalid")
+
+
 def read_krx_session(day: date, *, request_get=None) -> pd.DataFrame:
     """이미 지난 거래일의 최종 캐시. KRX 날짜 조회 없이 그날 파일을 바로 읽는다.
 
@@ -143,8 +164,7 @@ def read_krx_session(day: date, *, request_get=None) -> pd.DataFrame:
         if version("finance-datareader") != "0.9.202":
             raise KrCollectionError("fdr_version_unverified")
         frame = _read_cached_session(request_get or requests.get, day, {"User-Agent": "Mozilla/5.0"})
-        if (pd.to_numeric(frame["Marcap"], errors="coerce") > 0).mean() < 0.9:
-            raise KrCollectionError("kr_snapshot_invalid")
+        _require_session_values(frame)
         return frame
     except KrCollectionError:
         raise
@@ -243,8 +263,14 @@ def verify_against_reference(frame: pd.DataFrame, reference: Optional[pd.DataFra
 
 
 def collect_daily() -> pd.DataFrame:
-    """한 원천 응답의 세 시장을 합친다. 지난 세션을 today로 바꾸지 않는다."""
-    return _normalized_snapshot(read_krx_snapshot())
+    """한 원천 응답의 세 시장을 합친다. 지난 세션을 today로 바꾸지 않는다.
+
+    장 전·마감 전 파일(가격 '-'·시총 빈칸)은 kr_snapshot_invalid — 호출자가 검증 폴백으로 간다.
+    read_krx_snapshot 자체는 재무 경로가 휴장일 빈 스냅숏을 직접 다루므로 건드리지 않는다.
+    """
+    frame = read_krx_snapshot()
+    _require_session_values(frame)
+    return _normalized_snapshot(frame)
 
 
 def collect_session(day: date) -> pd.DataFrame:
