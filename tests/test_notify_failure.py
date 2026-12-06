@@ -127,7 +127,8 @@ def test_main_reports_send_failure_for_curl_fallback_without_echoing(monkeypatch
 def test_workflow_calls_script_with_fallback(name, job):
     text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8")
     assert "if: failure()" in text
-    assert f"python3 scripts/notify_failure.py --job {job}" in text
+    assert (f"python3 scripts/notify_failure.py --job {job}" in text
+            or (name == "kr-daily" and 'python3 scripts/notify_failure.py --job "$JOB"' in text))
     # 체크아웃 전 실패에도 알림이 가도록 고정 평문 curl 폴백을 유지한다
     assert "[ -f scripts/notify_failure.py ]" in text and "api.telegram.org" in text
     assert "MSG=\"🚨" not in text and "echo \"$MSG\"" not in text
@@ -144,3 +145,15 @@ def test_workflow_falls_back_to_plain_curl_when_script_send_fails(name):
     text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8")
     assert "command -v python3 > /dev/null && python3 scripts/notify_failure.py" in text
     assert '"disable_web_page_preview=true"' in text
+
+
+def test_kr_daily_index_only_failure_uses_kr_index_job():
+    """지수 스텝만 실패하면 'KR 시세 없음' 오보 대신 kr-index 알림(2026-12-06 Fable 리뷰)."""
+    text = (ROOT / ".github" / "workflows" / "kr-daily.yml").read_text(encoding="utf-8")
+    assert "id: snapshot" in text and "id: kr_index" in text
+    assert "SNAPSHOT_OUTCOME: ${{ steps.snapshot.outcome }}" in text
+    assert "INDEX_OUTCOME:    ${{ steps.kr_index.outcome }}" in text
+    assert '[ "$SNAPSHOT_OUTCOME" = "success" ] && [ "$INDEX_OUTCOME" = "failure" ]' in text
+    assert "JOB=kr-index" in text and "JOB=kr-daily" in text
+    msg = nf.build_message("kr-index", "", URL, NOW)
+    assert "종목 스냅샷은 정상" in msg and "오늘 KR 시세 없음" not in msg
