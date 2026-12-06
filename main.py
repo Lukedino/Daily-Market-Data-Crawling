@@ -37,6 +37,12 @@ main.py — 수집 전용 CLI 진입점
 
   # US/Crypto 종목 메타데이터 수집 (Sector/Industry/Market 태그, 주 1회)
   python main.py --mode sector-meta --market all --upload-drive
+
+  # KR 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 1회성 백필 — Drive 슬롯(placeholder) 수동 업로드 뒤
+  python main.py --mode kr-index-backfill --start-date 2024-01-01 --upload-drive
+
+  # KR 지수 증분(마지막 저장일 앞 5거래일 재조회)
+  python main.py --mode kr-index-daily --upload-drive
 """
 
 import argparse
@@ -855,6 +861,20 @@ def run_kr_backfill(args):
 # sector-meta 모드
 # ══════════════════════════════════════════════════════════════════════════════
 
+def run_kr_index(args):
+    """KR 지수(KOSPI·KOSDAQ) 일봉 — data/kr_index.py. 검증 실패는 고정 코드로 raise."""
+    from datetime import date as _date
+    from data import kr_index
+    upload = args.upload_drive
+    if args.mode == "kr-index-daily":
+        kr_index.run_daily(upload=upload)
+        return
+    start = (_date.fromisoformat(args.start_date) if args.start_date
+             else kr_index.BACKFILL_DEFAULT_START)
+    end = _date.fromisoformat(args.end_date) if args.end_date else None
+    kr_index.run_backfill(start, end, upload=upload)
+
+
 def run_sector_meta(args):
     """
     US/Crypto 종목 메타데이터 수집 (주 1회 실행).
@@ -943,7 +963,8 @@ def main():
     parser.add_argument(
         "--mode",
         choices=["bootstrap", "ohlc-backfill", "ohlc-rebase", "ohlc-update", "ohlc-new-backfill",
-                 "financials-update", "kr-daily", "kr-backfill", "kr-settle", "sector-meta"],
+                 "financials-update", "kr-daily", "kr-backfill", "kr-settle", "sector-meta",
+                 "kr-index-daily", "kr-index-backfill"],
         required=True,
         help=(
             "bootstrap: 과거 연도 일괄 수집 / "
@@ -955,7 +976,9 @@ def main():
             "kr-daily: KR 오늘 스냅샷 수집 (FDR) / "
             "kr-backfill: KR 과거 누락 구간 수집 (yfinance) / "
             "kr-settle: KR 잠정값을 공식 일봉(FinanceData/marcap)으로 정정 (--start-date 하한) / "
-            "sector-meta: US/Crypto 종목 메타데이터 수집 (Sector/Industry, 주 1회)"
+            "sector-meta: US/Crypto 종목 메타데이터 수집 (Sector/Industry, 주 1회) / "
+            "kr-index-daily: KR 지수(KOSPI·KOSDAQ) 일봉 증분 / "
+            "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01)"
         ),
     )
 
@@ -1087,6 +1110,8 @@ def main():
             run_kr_settle(args)
         elif args.mode == "sector-meta":
             run_sector_meta(args)
+        elif args.mode in ("kr-index-daily", "kr-index-backfill"):
+            run_kr_index(args)
 
 
 if __name__ == "__main__":

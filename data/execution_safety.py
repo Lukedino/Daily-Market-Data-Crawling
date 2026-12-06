@@ -57,7 +57,7 @@ _SOURCES = {
     "main.py", "execution_safety.py", "collector.py", "historical.py", "storage.py",
     "progress.py", "drive_uploader.py", "ohlc_collector.py", "ohlc_db.py",
     "kr_collector.py", "kr_db.py", "financials_collector.py", "financials_db.py",
-    "kr_financials_collector.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
+    "kr_financials_collector.py", "kr_index.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
 }
 _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "collection_started", "collection_completed", "dry_run", "status_requested",
@@ -71,7 +71,9 @@ _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "kr_coverage_checked", "kr_coverage_insufficient", "kr_coverage_unverified",
            "kr_coverage_gap_blocked",
            "kr_official_settled", "kr_official_absent", "kr_official_failed",
-           "kr_official_stale", "kr_official_planned", "kr_closed_sessions_dropped"}
+           "kr_official_stale", "kr_official_planned", "kr_closed_sessions_dropped",
+           "kr_index_up_to_date", "kr_index_closed_rows_excluded", "kr_index_saved",
+           "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed"}
 # Every snake_case code raised anywhere in data/, scripts/ and main.py. A code that is
 # missing here is silently dropped from the artifact, so a failure shows as a bare
 # operation_failed with no cause — that is how the 2026-09-22 OHLC outage stayed opaque
@@ -100,7 +102,9 @@ _ERROR_CODES = {
     "kr_baseline_empty_response", "kr_baseline_failed", "kr_baseline_filename_invalid",
     "kr_baseline_invalid", "kr_baseline_schema_invalid", "kr_baseline_state_mismatch",
     "kr_baseline_unavailable", "kr_collection_empty_unverified", "kr_coverage_gap",
-    "kr_coverage_insufficient", "kr_local_filename_invalid", "kr_official_invalid", "kr_closed_session_unverified", "kr_prelisting_row_unverified",
+    "kr_coverage_insufficient", "kr_index_baseline_absent", "kr_index_basis_mismatch",
+    "kr_index_incomplete", "kr_index_slot_absent", "kr_index_source_failed",
+    "kr_index_values_invalid", "kr_local_filename_invalid", "kr_official_invalid", "kr_closed_session_unverified", "kr_prelisting_row_unverified",
     "kr_official_stale", "kr_official_unavailable", "kr_read_failed", "kr_save_failed",
     "kr_status_save_failed",
     "kr_snapshot_invalid", "kr_source_failed", "kr_source_redirected", "kr_source_too_large", "ohlc_baseline_absent",

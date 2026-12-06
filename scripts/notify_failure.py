@@ -31,6 +31,12 @@ JOBS: dict[str, dict[str, str]] = {
         "impact": "직전 정상본 유지 · 오늘 KR 시세 없음 → Mr.Market·KIS 가 하루 늦은 데이터로 돎",
         "action": "로그의 <code>code=</code> 값으로 원인 확인 후 KR Daily 재실행",
     },
+    "kr-index": {
+        "title": "KR 지수 수집 실패",
+        "target": "KOSPI·KOSDAQ 지수",
+        "impact": "종목 스냅샷은 정상 게시 · 지수 일봉만 미갱신 → 신호 원장 KR 벤치마크가 하루 늦음",
+        "action": "로그의 <code>code=</code> 값으로 원인 확인 후 KR Daily 재실행 (같은 코드가 매일 반복되면 커서 고착 — 수동 점검)",
+    },
     "ohlc-daily": {
         "title": "OHLC 일별 수집 실패",
         "target": "",

@@ -35,11 +35,26 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: KR Daily Snapshot
+        id: snapshot
         env:
           GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
         run: |
           ARGS="--mode kr-daily --upload-drive"
+          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
+          python main.py $ARGS
+      - name: KR Index Daily
+        id: kr_index
+        # KR 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 증분 — data/kr_index.py (2026-12-06, 신호 원장 벤치마크).
+        # 저장소 변수 KR_INDEX_ENABLED=true 일 때만 돈다: Drive kr_index/ 슬롯(placeholder) 업로드와
+        # kr-index-backfill 1회가 끝나기 전에 켜면 매일 kr_index_baseline_absent 로 실패 알림이 간다.
+        # 종목 스냅샷이 실패해도 지수는 따로 받는다(!cancelled) — 실패는 잡 실패로 아래 알림에 합쳐진다.
+        if: ${{ !cancelled() && vars.KR_INDEX_ENABLED == 'true' }}
+        env:
+          GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+        run: |
+          ARGS="--mode kr-index-daily --upload-drive"
           ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
           python main.py $ARGS
       - name: Upload log
@@ -67,16 +82,26 @@ jobs:
           TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # 종목 스냅샷은 성공하고 지수 스텝만 실패했으면 'KR 시세 없음' 오보 대신 지수 전용 알림을 보낸다
+          # (2026-12-06 Fable 리뷰). 설치 단계 등에서 죽어 snapshot 이 skipped 면 kr-daily 그대로.
+          SNAPSHOT_OUTCOME: ${{ steps.snapshot.outcome }}
+          INDEX_OUTCOME:    ${{ steps.kr_index.outcome }}
         run: |
+          JOB=kr-daily
+          LABEL="KR 일별 수집 실패"
+          if [ "$SNAPSHOT_OUTCOME" = "success" ] && [ "$INDEX_OUTCOME" = "failure" ]; then
+            JOB=kr-index
+            LABEL="KR 지수 수집 실패(종목 스냅샷은 정상)"
+          fi
           if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
             echo "텔레그램 시크릿 미설정 - 실패 알림 생략"
             exit 0
           fi
           # 양식(HTML·KST 시각·로그 링크)은 scripts/notify_failure.py 한 곳에 둔다.
           # 체크아웃 전에 죽어 스크립트가 없으면 고정 평문으로 직접 보낸다.
-          if [ -f scripts/notify_failure.py ] && command -v python3 > /dev/null && python3 scripts/notify_failure.py --job kr-daily; then
+          if [ -f scripts/notify_failure.py ] && command -v python3 > /dev/null && python3 scripts/notify_failure.py --job "$JOB"; then
             :
           else
-            MSG="🔴 [Daily-Market] KR 일별 수집 실패 · 실행 로그: ${RUN_URL}"
+            MSG="🔴 [Daily-Market] ${LABEL} · 실행 로그: ${RUN_URL}"
             curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${MSG}" --data-urlencode "disable_web_page_preview=true" > /dev/null
           fi

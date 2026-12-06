@@ -1,0 +1,214 @@
+"""KR 지수(KOSPI·KOSDAQ) 일봉 수집 — 합성 원천·임시 로컬 DB만(네트워크·Drive 0)."""
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+import main as entry
+from data import execution_safety, krx_calendar, kr_index, ohlc_db
+
+KST = timezone(timedelta(hours=9))
+ROOT = Path(__file__).resolve().parents[1]
+# 2024 설 연휴: 02-09(금)·02-12(월 대체) 휴장 — 달력이 그렇게 아는지 먼저 확인한다.
+HOLIDAY = date(2024, 2, 9)
+
+
+def _late(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, 23, 0, tzinfo=KST)
+
+
+def _base(symbol: str) -> float:
+    return 2500.0 if symbol == "^KS11" else 800.0
+
+
+def make_fetcher(*, skip=(), holiday_rows=(), bad=(), shift=0.0, calls=None):
+    """[start, end) 의 KRX 거래일마다 봉을 만든다. 휴장일 행·빠진 날·잘못된 값을 주입할 수 있다."""
+    def fetcher(symbol, start, end_exclusive):
+        if calls is not None:
+            calls.append((symbol, start, end_exclusive))
+        rows, day = [], start
+        while day < end_exclusive:
+            open_day = krx_calendar.session_status(day)[0] != "closed"
+            if (open_day and (symbol, day) not in skip) or day in holiday_rows:
+                close = _base(symbol) + day.toordinal() % 50 + shift
+                high, low = close + 5, close - 5
+                if (symbol, day) in bad:
+                    high = low - 1
+                rows.append({"Date": pd.Timestamp(day).tz_localize("Asia/Seoul"),
+                             "Open": close - 1, "High": high, "Low": low, "Close": close,
+                             "Volume": 1000.0})
+            day += timedelta(days=1)
+        return pd.DataFrame(rows).set_index("Date") if rows else pd.DataFrame()
+    return fetcher
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setattr(ohlc_db, "_LOCAL_ROOT", tmp_path / "ohlc_db")
+    monkeypatch.setattr(ohlc_db, "_STATUS_PATH", tmp_path / "db_status.json")
+    monkeypatch.setattr(ohlc_db, "_PENDING_PATH", tmp_path / "backfill_pending.json")
+
+    def no_drive(*a, **k):
+        raise AssertionError("Drive 접근 금지")
+    monkeypatch.setattr(ohlc_db, "download_year_state", no_drive)
+    monkeypatch.setattr(ohlc_db, "upload_years", no_drive)
+    return tmp_path
+
+
+def _stored(year=2024):
+    df = ohlc_db.load_year(kr_index.MARKET, year, strict=True)
+    df["Date"] = pd.to_datetime(df["Date"]).dt.date
+    return df
+
+
+def test_calendar_assumption():
+    assert krx_calendar.session_status(HOLIDAY)[0] == "closed"
+
+
+def test_backfill_writes_both_indices_for_every_session_and_drops_holiday_rows(db):
+    start, end = date(2024, 2, 1), date(2024, 2, 20)
+    result = kr_index.run_backfill(start, end, upload=False,
+                                   fetcher=make_fetcher(holiday_rows={HOLIDAY}), now_kst=_late(end))
+    df = _stored()
+    sessions = krx_calendar.trading_days(start, end)
+    assert set(df["Ticker"]) == {"^KS11", "^KQ11"}
+    assert sorted(set(df["Date"])) == sessions
+    assert len(df) == 2 * len(sessions) == result["rows"]
+    assert HOLIDAY not in set(df["Date"])
+    # 앞쪽 여유로 받은 봉 덕에 첫날 등락률도 채워진다. 지수엔 거래대금·시총이 없다.
+    assert df["ChangesRatio"].notna().all()
+    assert df["Amount"].isna().all() and df["MarketCap"].isna().all()
+    assert list(df.columns) == kr_index._SCHEMA_COLS
+
+
+def test_missing_session_for_one_index_blocks_the_whole_save(db):
+    start, end = date(2024, 2, 1), date(2024, 2, 20)
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_backfill(start, end, upload=False,
+                              fetcher=make_fetcher(skip={("^KQ11", date(2024, 2, 14))}), now_kst=_late(end))
+    assert error.value.code == "kr_index_incomplete"
+    assert not ohlc_db.local_path(kr_index.MARKET, 2024).exists()
+
+
+def test_invalid_bar_is_rejected(db):
+    start, end = date(2024, 2, 1), date(2024, 2, 20)
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_backfill(start, end, upload=False,
+                              fetcher=make_fetcher(bad={("^KS11", date(2024, 2, 13))}), now_kst=_late(end))
+    assert error.value.code == "kr_index_values_invalid"
+
+
+def test_source_failure_and_empty_response_are_typed(db):
+    def boom(*a):
+        raise RuntimeError("https://example.invalid secret-ish detail")
+    for fetcher in (boom, lambda *a: pd.DataFrame()):
+        with pytest.raises(kr_index.KrIndexError) as error:
+            kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 20), upload=False,
+                                  fetcher=fetcher, now_kst=_late(date(2024, 2, 20)))
+        assert error.value.code == "kr_index_source_failed"
+
+
+def test_unfinished_today_bar_is_neither_required_nor_saved(db):
+    today = date(2024, 2, 20)
+    morning = datetime(2024, 2, 20, 10, 0, tzinfo=KST)
+    kr_index.run_backfill(date(2024, 2, 1), today, upload=False,
+                          fetcher=make_fetcher(skip={("^KS11", today), ("^KQ11", today)}), now_kst=morning)
+    assert max(_stored()["Date"]) == date(2024, 2, 19)
+
+
+def test_daily_refetches_recent_sessions_and_appends(db):
+    kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 16), upload=False,
+                          fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 16)))
+    calls = []
+    result = kr_index.run_daily(upload=False, fetcher=make_fetcher(calls=calls), now_kst=_late(date(2024, 2, 20)))
+    df = _stored()
+    assert max(df["Date"]) == date(2024, 2, 20)
+    assert not df.duplicated(["Ticker", "Date"]).any()
+    # 재조회 시작 = 마지막 저장일(02-16) 포함 5거래일 전 → 16·15·14·13·08 (02-09·02-12 휴장).
+    assert result["start"] == date(2024, 2, 8)
+    assert result["compared"] > 0
+
+
+def test_daily_without_backfill_refuses(db):
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 20)))
+    assert error.value.code == "kr_index_baseline_absent"
+
+
+def test_changed_history_is_a_basis_mismatch_and_leaves_file_untouched(db):
+    kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 16), upload=False,
+                          fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 16)))
+    before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(shift=10.0), now_kst=_late(date(2024, 2, 20)))
+    assert error.value.code == "kr_index_basis_mismatch"
+    assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
+
+
+def test_upload_requires_existing_drive_slot_before_fetching(db, monkeypatch):
+    monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "absent")
+    calls = []
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 20), upload=True,
+                              fetcher=make_fetcher(calls=calls), now_kst=_late(date(2024, 2, 20)))
+    assert error.value.code == "kr_index_slot_absent" and calls == []
+
+
+def test_failed_baseline_download_writes_nothing(db, monkeypatch):
+    monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "failed")
+    with pytest.raises(ohlc_db.DriveSyncError):
+        kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 20), upload=True,
+                              fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 20)))
+    assert not ohlc_db.local_path(kr_index.MARKET, 2024).exists()
+
+
+def test_upload_failure_is_raised(db, monkeypatch):
+    monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "ok")
+    monkeypatch.setattr(ohlc_db, "upload_years", lambda market, years, uploader=None: [f"{market}_2024.parquet"])
+    with pytest.raises(ohlc_db.DriveSyncError):
+        kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 20), upload=True,
+                              fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 20)))
+
+
+def test_upload_success_publishes_written_years(db, monkeypatch):
+    monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "ok")
+    published = []
+    monkeypatch.setattr(ohlc_db, "upload_years",
+                        lambda market, years, uploader=None: published.append((market, years)) or [])
+    kr_index.run_backfill(date(2023, 12, 20), date(2024, 1, 10), upload=True,
+                          fetcher=make_fetcher(), now_kst=_late(date(2024, 1, 10)))
+    assert published == [("kr_index", [2023, 2024])]
+
+
+def test_codes_events_and_source_are_public():
+    for code in ("kr_index_source_failed", "kr_index_values_invalid", "kr_index_incomplete",
+                 "kr_index_basis_mismatch", "kr_index_slot_absent", "kr_index_baseline_absent"):
+        assert code in execution_safety._ERROR_CODES
+    assert "kr_index.py" in execution_safety._SOURCES
+    assert "kr_index_saved" in execution_safety._EVENTS
+
+
+def test_cli_modes_and_drive_path_are_registered():
+    text = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert '"kr-index-daily", "kr-index-backfill"' in text
+    from config import DRIVE_PATHS
+    assert DRIVE_PATHS["ohlc_kr_index"] == "kr_index"
+
+
+def test_daily_workflow_step_is_gated_by_repository_variable():
+    text = (ROOT / ".github" / "workflows" / "kr-daily.yml").read_text(encoding="utf-8")
+    assert "--mode kr-index-daily --upload-drive" in text
+    assert "vars.KR_INDEX_ENABLED == 'true'" in text
+    backfill = (ROOT / ".github" / "workflows" / "kr-index-backfill.yml").read_text(encoding="utf-8")
+    assert "daily-market-drive-writer" in backfill and "kr-index-backfill" in backfill
+
+
+def test_placeholders_are_valid_zero_row_slots(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ph", ROOT / "scripts" / "make_kr_index_placeholders.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (path,) = module.write(tmp_path, [2024])
+    frame = ohlc_db._read_year_path(path, 2024)
+    assert frame.empty and list(frame.columns) == kr_index._SCHEMA_COLS
