@@ -48,6 +48,7 @@ DRIVE_PATHS = {
     "ohlc_us":       "us",            # US 주식/ETF OHLC (연도별 parquet)
     "ohlc_crypto":   "crypto",        # 크립토 OHLC (연도별 parquet)
     "ohlc_kr":       "kr",            # KR 시장 OHLC+시총 (연도별 parquet, 구 marcap 폴더)
+    "ohlc_kr_index": "kr_index",      # KR 지수 KOSPI(^KS11)·KOSDAQ(^KQ11) 일봉 (연도별 parquet, 2026-12-06)
     "ohlc_meta":     "_meta",         # DB 상태 메타 (db_status.json)
     "us_financials": "us/financials", # US 분기 재무제표
     "kr_financials": "kr/financials", # KR 분기 재무제표 (섹터리더 2단계 KR)

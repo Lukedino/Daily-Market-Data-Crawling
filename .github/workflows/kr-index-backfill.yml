@@ -1,0 +1,66 @@
+name: "KR Index Backfill — KOSPI·KOSDAQ 지수 일봉 1회성 백필"
+
+# 수동 1회성. 먼저 Drive kr_index/ 폴더에 kr_index_placeholders/ 의 빈 슬롯(2024~2030)을 사람이 올린다 —
+# 슬롯이 없으면 수집 전에 kr_index_slot_absent 로 멈춘다(SA 는 새 파일을 못 만든다). 자세한 순서는 CLAUDE.md.
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: '수집 시작일 (YYYY-MM-DD, 200일선용 1년 이상)'
+        required: true
+        default: '2024-01-01'
+      end_date:
+        description: '수집 종료일 (YYYY-MM-DD, 비우면 오늘)'
+        required: false
+        default: ''
+      dry_run:
+        description: '테스트 실행 (저장 없음)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# All markets share Drive metadata; retain queued jobs as well as the active job.
+concurrency:
+  group: daily-market-drive-writer
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  kr-index-backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: KR Index Backfill
+        env:
+          START_DATE:                  ${{ inputs.start_date }}
+          END_DATE:                    ${{ inputs.end_date }}
+          DRY_RUN:                     ${{ inputs.dry_run }}
+          GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+        # workflow_dispatch 입력은 run: 에 직접 보간하지 않고 env 로 받아 형식 검증 후 배열 인자로 넘긴다.
+        run: |
+          set -euo pipefail
+          [[ "$START_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "invalid start_date"; exit 1; }
+          [[ -z "$END_DATE" || "$END_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "invalid end_date"; exit 1; }
+          ARGS=(--mode kr-index-backfill --upload-drive --start-date "$START_DATE")
+          [[ -n "$END_DATE" ]] && ARGS+=(--end-date "$END_DATE")
+          [[ "$DRY_RUN" == "true" ]] && ARGS+=(--dry-run)
+          python main.py "${ARGS[@]}"
+      - name: Upload log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: kr-index-backfill-log-${{ github.run_id }}
+          path: collection.log
+          retention-days: 14

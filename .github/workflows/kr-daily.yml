@@ -42,6 +42,19 @@ jobs:
           ARGS="--mode kr-daily --upload-drive"
           ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
           python main.py $ARGS
+      - name: KR Index Daily
+        # KR 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 증분 — data/kr_index.py (2026-12-06, 신호 원장 벤치마크).
+        # 저장소 변수 KR_INDEX_ENABLED=true 일 때만 돈다: Drive kr_index/ 슬롯(placeholder) 업로드와
+        # kr-index-backfill 1회가 끝나기 전에 켜면 매일 kr_index_baseline_absent 로 실패 알림이 간다.
+        # 종목 스냅샷이 실패해도 지수는 따로 받는다(!cancelled) — 실패는 잡 실패로 아래 알림에 합쳐진다.
+        if: ${{ !cancelled() && vars.KR_INDEX_ENABLED == 'true' }}
+        env:
+          GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+        run: |
+          ARGS="--mode kr-index-daily --upload-drive"
+          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
+          python main.py $ARGS
       - name: Upload log
         if: always()
         # 아티팩트 서비스가 딸꾹하면(FinalizeArtifact 403 등) 이 스텝 실패로 잡 전체가

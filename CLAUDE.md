@@ -33,6 +33,8 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
     ├─ crypto/      ← 크립토 OHLC (연도별 parquet)
     │   ├─ crypto_YYYY.parquet
     │   └─ crypto_sector_meta.parquet  ← 종목 메타 (Market="Crypto", 주 1회 갱신)
+    ├─ kr_index/    ← KR 지수 KOSPI(^KS11)·KOSDAQ(^KQ11) 일봉 (OHLC 스키마, 연도별 parquet, 2026-12-06)
+    │   └─ kr_index_YYYY.parquet   (2024~2030 빈 슬롯은 kr_index_placeholders/ — 수동 업로드)
     └─ _meta/       ← DB 상태 메타 (db_status.json)
 ```
 
@@ -62,6 +64,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 |------|--------|------|
 | `kr-daily.yml` | 외부 디스패처 → workflow_dispatch, 평일 UTC 14:00 (KST 23:00) | KR 일별 스냅샷 수집 + 자동 갭 보정 (2026-10-21 cron 16:30 KST 에서 이관 — FDR 당일 CSV 최종 갱신 ~22:30 KST 뒤, Mr.Market 크롤러 23:30 KST 앞) |
 | `kr-backfill.yml` | workflow_dispatch | KR 누락 구간 과거 수집 |
+| `kr-index-backfill.yml` | workflow_dispatch | KR 지수(KOSPI·KOSDAQ) 일봉 1회성 백필(기본 2024-01-01~) |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 월~토 UTC 22:23 (KST 다음 날 07:23) | US/Crypto OHLC 일별 수집 |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 매일 UTC 00:41 (KST 09:41) | Crypto 전용 — 전일 확정 캔들 수집 |
 | `ohlc-backfill.yml` | workflow_dispatch | US/Crypto OHLC 과거 수집 |
@@ -70,7 +73,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 | `sector-meta.yml` | 매주 일요일 UTC 01:00 (KST 10:00) | US/Crypto Sector/Industry/Market 태그 수집 |
 | `market-snapshot.yml` | 외부 디스패처(PA `market-snapshot`, 매일 UTC 21:15 = KST 06:15) → workflow_dispatch | PA 아침 브리핑용 공개 시장 숫자(고정 지수·ETF·환율·원자재·크립토 26개 + 공개 김프) → artifact `market-snapshot`. **Secret 0·Drive 미사용**이라 아래 Drive 쓰기 그룹 밖(`scripts/market_snapshot.py`, 정적 검사 `tests/test_market_snapshot.py`) |
 
-Drive 를 쓰는 7개 워크플로는 Drive 연도 파일과 `_meta`를 공유하므로 같은 concurrency 그룹
+Drive 를 쓰는 8개 워크플로는 Drive 연도 파일과 `_meta`를 공유하므로 같은 concurrency 그룹
 `daily-market-drive-writer`에서 하나씩 실행한다. `cancel-in-progress: false`와
 `queue: max`를 사용해 실행 중 작업을 유지하고 최대 100개까지 대기시킨다.
 긴 백필·재무 작업은 후속 일간 수집을 지연시킬 수 있으며, 대기 순서는 디스패치 순서와
@@ -106,6 +109,10 @@ python main.py --mode kr-settle --start-date 2026-01-01 --drop-closed-dates 2026
 
 # 신규 종목만 과거 이력 백필
 python main.py --mode ohlc-new-backfill --market us --upload-drive
+
+# KR 지수(KOSPI·KOSDAQ) — 1회성 백필 / 증분
+python main.py --mode kr-index-backfill --start-date 2024-01-01 --upload-drive
+python main.py --mode kr-index-daily --upload-drive
 ```
 
 **로컬 테스트**: 전용 `.venv`(gitignore)에 고정 의존성을 설치해 돌린다. 전역 Python 의 FDR(0.9.110)로 돌리면 KR 원천 테스트 10건이 `fdr_version_unverified` 로 실패한다.
@@ -182,6 +189,21 @@ Market | MarketId | Rank | Date
 
 ---
 
+## KR 지수 일봉 (kr_index, 2026-12-06)
+
+`data/kr_index.py` — 야후 `^KS11`(KOSPI)·`^KQ11`(KOSDAQ) 가격 지수 일봉을 별도 시장 `kr_index` 로 저장한다(종목 marcap 파일과 섞지 않음).
+스키마는 US/Crypto OHLC 와 같고 Amount·MarketCap 은 NaN. 커서는 연도 파일의 마지막 날짜(`db_status.json` 안 씀), 증분은 마지막 저장일 포함 5거래일을 다시 받는다.
+검증 실패는 저장·게시 0 + 고정 코드: `kr_index_source_failed`·`kr_index_values_invalid`·`kr_index_incomplete`(KRX 거래일마다 두 지수 필수, 오늘은 18:00 KST 이후만)·
+`kr_index_basis_mismatch`(저장본 종가 0.05% 대조, 마지막 저장일 면제)·`kr_index_slot_absent`(업로드할 연도 슬롯이 Drive 에 없음, 수집 전)·`kr_index_baseline_absent`(백필 전 증분).
+
+**운영 시작 순서(사용자, 1회)**
+1. Drive `[Database] Market Crawling Data/` 에 폴더 `kr_index` 를 만들고 `kr_index_placeholders/kr_index_2024~2030.parquet` 7개 업로드(SA 는 새 파일 생성 불가)
+2. Actions → `KR Index Backfill` 을 `start_date=2024-01-01` 로 1회 실행(먼저 `dry_run=true` 도 가능). 지수 2개 × 약 3년이라 수 분
+3. 성공 확인 뒤 저장소 변수 `KR_INDEX_ENABLED=true`(Settings → Variables) — 그때부터 `kr-daily.yml` 이 매 평일 증분 스텝을 돈다. 켜기 전엔 스텝이 건너뛰어진다
+4. 2031년 이후 슬롯은 `python scripts/make_kr_index_placeholders.py --years 2031` 로 만들어 같은 폴더에 올린다
+
+---
+
 ## 공식값 정정 (kr-daily · kr-backfill · kr-settle)
 
 당일 fdr 스냅숏은 **잠정값**이다(거래량은 공식보다 항상 작고, 일부 가격도 다르다). 공식 원천은
@@ -231,6 +253,7 @@ python scripts/verify_kr.py --drive --fix
 | `data/local/ohlc_db/kr/marcap-YYYY.parquet` | KR OHLC + 시총 | 매일 |
 | `data/local/ohlc_db/us/us_YYYY.parquet` | US OHLC + MarketCap | 매일 |
 | `data/local/ohlc_db/crypto/crypto_YYYY.parquet` | Crypto OHLC + MarketCap | 매일 |
+| `data/local/ohlc_db/kr_index/kr_index_YYYY.parquet` | KR 지수 ^KS11·^KQ11 OHLC | 평일(kr-daily 스텝) |
 | `data/local/ohlc_db/us/us_sector_meta.parquet` | US Sector/Industry/Market 태그 | 주 1회 (일요일) |
 | `data/local/ohlc_db/crypto/crypto_sector_meta.parquet` | Crypto Market 태그 | 주 1회 (일요일) |
 
