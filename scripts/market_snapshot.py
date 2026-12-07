@@ -120,7 +120,7 @@ def merge_kr_fallback(primary: Closes, extra: Closes, before: date | None = None
         return primary, False
     anchor_date, anchor_close = clean[-1]
     other = extra_clean.get(anchor_date)
-    if other is None or abs(other / anchor_close - 1.0) > KR_FALLBACK_TOLERANCE:
+    if other is None or abs(other / anchor_close - 1.0) > KR_FALLBACK_TOLERANCE + 1e-9:  # 경계(정확히 0.2%)는 허용
         return primary, False
     newer = sorted((d, c) for d, c in extra_clean.items() if d > anchor_date)
     if not newer:
@@ -133,9 +133,12 @@ def fetch_kr_index_fdr(symbols: list[str]) -> dict[str, Closes]:
 
     start = (datetime.now(timezone.utc) - timedelta(days=KR_FALLBACK_LOOKBACK_DAYS)).date().isoformat()
     out: dict[str, Closes] = {}
-    for symbol in symbols:
-        frame = fdr.DataReader(symbol.lstrip("^"), start)
-        out[symbol] = [(ts.date(), float(v)) for ts, v in frame["Close"].items()]
+    for symbol in symbols:  # 지수별로 격리 — 한 지수 실패가 다른 지수 보완을 막지 않게
+        try:
+            frame = fdr.DataReader(symbol.lstrip("^"), start)
+            out[symbol] = [(ts.date(), float(v)) for ts, v in frame["Close"].items()]
+        except Exception as exc:
+            print(f"market_snapshot: kr fallback symbol unavailable ({type(exc).__name__})")
     return out
 
 

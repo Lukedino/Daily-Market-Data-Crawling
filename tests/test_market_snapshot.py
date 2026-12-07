@@ -131,6 +131,29 @@ def test_kr_fallback_rejected_when_overlap_disagrees():
     assert ms.merge_kr_fallback(primary, extra) == (primary, False)
 
 
+@pytest.mark.parametrize("anchor,ok", [(100.2, True), (99.8, True), (100.201, False), (99.799, False)])
+def test_kr_fallback_tolerance_boundary(anchor, ok):
+    primary = [(D(2026, 12, 4), 100.0)]
+    extra = [(D(2026, 12, 4), anchor), (D(2026, 12, 7), 101.0)]
+    assert ms.merge_kr_fallback(primary, extra)[1] is ok
+
+
+def test_fetch_kr_index_fdr_isolates_symbol_failures(monkeypatch, capsys):
+    pd = pytest.importorskip("pandas")
+    import sys
+    import types
+
+    def reader(symbol, _start):
+        if symbol == "KQ11":
+            raise ConnectionError("x")
+        return pd.DataFrame({"Close": [1.0, 2.0]}, index=pd.to_datetime(["2026-12-04", "2026-12-07"]))
+
+    monkeypatch.setitem(sys.modules, "FinanceDataReader", types.SimpleNamespace(DataReader=reader))
+    got = ms.fetch_kr_index_fdr(["^KS11", "^KQ11"])
+    assert got == {"^KS11": [(D(2026, 12, 4), 1.0), (D(2026, 12, 7), 2.0)]}
+    assert "kr fallback symbol unavailable (ConnectionError)" in capsys.readouterr().out
+
+
 def test_kr_fallback_needs_an_agreeing_overlap_day():
     primary = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), 101.0)]
     extra = [(D(2026, 12, 7), 104.0)]  # 겹치는 날이 없으면 기준을 입증 못 함
