@@ -105,6 +105,126 @@ def test_build_snapshot_survives_total_fetch_failure():
     assert snap["kimchi"] is None
 
 
+# ── KR 지수 보조 원천(야후 지연 보완, 2026-12-08) ──────────────────────────────
+
+D = date
+
+
+def test_kr_fallback_appends_newer_sessions_only():
+    primary = [(D(2026, 12, 3), 5518.27), (D(2026, 12, 4), 5241.55)]
+    extra = [(D(2026, 12, 3), 5518.27), (D(2026, 12, 4), 5241.55), (D(2026, 12, 7), 5223.94)]
+    merged, used = ms.merge_kr_fallback(primary, extra)
+    assert used is True
+    assert merged == primary + [(D(2026, 12, 7), 5223.94)]
+    assert ms.instrument_from_closes("KOSPI", merged)["sessionDate"] == "2026-12-07"
+
+
+def test_kr_fallback_never_overrides_primary_values():
+    primary = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), 101.0)]
+    extra = [(D(2026, 12, 4), 101.02)]  # 같은 날은 1순위 값 유지, 새 날짜 없음
+    assert ms.merge_kr_fallback(primary, extra) == (primary, False)
+
+
+def test_kr_fallback_rejected_when_overlap_disagrees():
+    primary = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), 101.0)]
+    extra = [(D(2026, 12, 4), 103.0), (D(2026, 12, 7), 104.0)]  # 겹치는 날 2% 차이 → 기준 불일치
+    assert ms.merge_kr_fallback(primary, extra) == (primary, False)
+
+
+@pytest.mark.parametrize("anchor,ok", [(100.2, True), (99.8, True), (100.201, False), (99.799, False)])
+def test_kr_fallback_tolerance_boundary(anchor, ok):
+    primary = [(D(2026, 12, 4), 100.0)]
+    extra = [(D(2026, 12, 4), anchor), (D(2026, 12, 7), 101.0)]
+    assert ms.merge_kr_fallback(primary, extra)[1] is ok
+
+
+def test_fetch_kr_index_fdr_isolates_symbol_failures(monkeypatch, capsys):
+    pd = pytest.importorskip("pandas")
+    import sys
+    import types
+
+    def reader(symbol, _start):
+        if symbol == "KQ11":
+            raise ConnectionError("x")
+        return pd.DataFrame({"Close": [1.0, 2.0]}, index=pd.to_datetime(["2026-12-04", "2026-12-07"]))
+
+    monkeypatch.setitem(sys.modules, "FinanceDataReader", types.SimpleNamespace(DataReader=reader))
+    got = ms.fetch_kr_index_fdr(["^KS11", "^KQ11"])
+    assert got == {"^KS11": [(D(2026, 12, 4), 1.0), (D(2026, 12, 7), 2.0)]}
+    assert "kr fallback symbol unavailable (ConnectionError)" in capsys.readouterr().out
+
+
+def test_kr_fallback_needs_an_agreeing_overlap_day():
+    primary = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), 101.0)]
+    extra = [(D(2026, 12, 7), 104.0)]  # 겹치는 날이 없으면 기준을 입증 못 함
+    assert ms.merge_kr_fallback(primary, extra) == (primary, False)
+
+
+def test_kr_fallback_skips_unusable_values():
+    primary = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), float("nan"))]
+    extra = [(D(2026, 12, 3), 100.0), (D(2026, 12, 4), 101.0), (D(2026, 12, 7), float("nan"))]
+    merged, used = ms.merge_kr_fallback(primary, extra)
+    assert used is True and merged[-1] == (D(2026, 12, 4), 101.0)
+
+
+def test_kr_fallback_ignores_today_kst_partial_bar():
+    primary = [(D(2026, 12, 4), 101.0)]
+    extra = [(D(2026, 12, 4), 101.0), (D(2026, 12, 7), 102.0), (D(2026, 12, 8), 99.0)]
+    merged, used = ms.merge_kr_fallback(primary, extra, before=D(2026, 12, 8))
+    assert used is True and merged[-1] == (D(2026, 12, 7), 102.0)
+
+
+def test_build_snapshot_kr_fallback_cutoff_is_kst_date(capsys):
+    # 2026-12-08 01:00 UTC = 10:00 KST(장중) → 12-08 봉은 쓰지 않는다
+    now = datetime(2026, 12, 8, 1, 0, tzinfo=timezone.utc)
+
+    def fetch_closes(symbols):
+        return {s: [(D(2026, 12, 3), 10.0), (D(2026, 12, 4), 11.0)] for s in symbols}
+
+    def fetch_kr(symbols):
+        return {s: [(D(2026, 12, 4), 11.0), (D(2026, 12, 8), 9.0)] for s in symbols}
+
+    snap = ms.build_snapshot(fetch_closes, lambda: None, now, fetch_kr_fallback=fetch_kr)
+    assert next(i for i in snap["instruments"] if i["key"] == "KOSPI")["sessionDate"] == "2026-12-04"
+    assert "kr_fallback=0" in capsys.readouterr().out
+
+
+def test_build_snapshot_uses_kr_fallback_only_for_kr_indexes(capsys):
+    def fetch_closes(symbols):
+        return {s: [(D(2026, 12, 3), 10.0), (D(2026, 12, 4), 11.0)] for s in symbols}
+
+    def fetch_kr(symbols):
+        assert symbols == ["^KS11", "^KQ11"]
+        return {s: [(D(2026, 12, 4), 11.0), (D(2026, 12, 7), 11.11)] for s in symbols}
+
+    now = datetime(2026, 12, 7, 21, 15, tzinfo=timezone.utc)  # 12-08 06:15 KST(브리핑 스냅숏 슬롯)
+    snap = ms.build_snapshot(fetch_closes, lambda: None, now, fetch_kr_fallback=fetch_kr)
+    by = {i["key"]: i for i in snap["instruments"]}
+    assert by["KOSPI"]["sessionDate"] == "2026-12-07" and by["KOSPI"]["changePct"] == 1.0
+    assert by["KOSDAQ"]["sessionDate"] == "2026-12-07"
+    assert by["SPX"]["sessionDate"] == "2026-12-04"
+    assert set(snap) == {"v", "generatedAt", "instruments", "kimchi"}  # PA 스키마(strict) 계약 그대로
+    assert "market_snapshot: kr_fallback=2" in capsys.readouterr().out
+
+
+def test_build_snapshot_survives_kr_fallback_failure(capsys):
+    def fetch_closes(symbols):
+        return {s: [(D(2026, 12, 3), 10.0), (D(2026, 12, 4), 11.0)] for s in symbols}
+
+    def boom(_symbols):
+        raise RuntimeError("fdr down")
+
+    snap = ms.build_snapshot(fetch_closes, lambda: None, NOW, fetch_kr_fallback=boom)
+    assert next(i for i in snap["instruments"] if i["key"] == "KOSPI")["sessionDate"] == "2026-12-04"
+    out = capsys.readouterr().out
+    assert "kr fallback unavailable (RuntimeError)" in out and "fdr down" not in out
+
+
+def test_build_snapshot_without_fallback_keeps_contract_shape():
+    snap = ms.build_snapshot(lambda s: {}, lambda: None, NOW)
+    assert set(snap) == {"v", "generatedAt", "instruments", "kimchi"}
+
+
 def test_closes_from_frame_reads_close_column_per_symbol():
     pd = pytest.importorskip("pandas")
     idx = pd.to_datetime(["2026-11-21", "2026-11-24"])
@@ -132,7 +252,7 @@ def test_script_imports_nothing_that_can_reach_private_data():
             names.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             names.add((node.module or "").split(".")[0])
-    assert names <= {"__future__", "argparse", "dataclasses", "datetime", "json", "math", "pathlib", "sys", "typing", "requests", "yfinance"}, names
+    assert names <= {"__future__", "argparse", "dataclasses", "datetime", "json", "math", "pathlib", "sys", "typing", "requests", "yfinance", "FinanceDataReader"}, names
 
 
 def test_script_has_no_private_source_markers():
