@@ -16,7 +16,7 @@ import json
 import math
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +25,11 @@ KIMCHI_STATE_URL = "https://raw.githubusercontent.com/Lukedino/Kimchi-Premium-Mo
 KIMCHI_MAX_BYTES = 1024 * 1024
 KIMCHI_ABS_LIMIT = 30.0
 HTTP_TIMEOUT_SEC = 20
+# KR 지수 보조 원천(FDR) — 야후가 직전 KRX 세션 봉을 늦게 올리는 날 보완(2026-12-08: 06:15 KST 에 12-07 봉 없음)
+KR_FALLBACK_SYMBOLS = ("^KS11", "^KQ11")
+KR_FALLBACK_TOLERANCE = 0.002  # 겹치는 날 종가가 0.2% 넘게 다르면 기준이 다른 것으로 보고 쓰지 않는다
+KR_FALLBACK_LOOKBACK_DAYS = 15
+KST_OFFSET = timedelta(hours=9)
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,35 @@ def closes_from_frame(frame, symbols: list[str]) -> dict[str, Closes]:
     return out
 
 
+def merge_kr_fallback(primary: Closes, extra: Closes, before: date | None = None) -> tuple[Closes, bool]:
+    """1순위(야후) 마지막 유효 봉 뒤의 보조 원천 봉만 덧붙인다. 1순위 값은 절대 바꾸지 않는다.
+
+    보조 원천과 겹치는 날 중 1순위의 마지막 유효 봉 종가가 허용 오차 안에서 일치해야(같은 기준 입증) 쓴다."""
+    clean = sorted(((d, float(c)) for d, c in primary if _usable(c)), key=lambda r: r[0])
+    extra_clean = {d: float(c) for d, c in extra if _usable(c) and (before is None or d < before)}
+    if not clean or not extra_clean:
+        return primary, False
+    anchor_date, anchor_close = clean[-1]
+    other = extra_clean.get(anchor_date)
+    if other is None or abs(other / anchor_close - 1.0) > KR_FALLBACK_TOLERANCE:
+        return primary, False
+    newer = sorted((d, c) for d, c in extra_clean.items() if d > anchor_date)
+    if not newer:
+        return primary, False
+    return clean + newer, True
+
+
+def fetch_kr_index_fdr(symbols: list[str]) -> dict[str, Closes]:
+    import FinanceDataReader as fdr
+
+    start = (datetime.now(timezone.utc) - timedelta(days=KR_FALLBACK_LOOKBACK_DAYS)).date().isoformat()
+    out: dict[str, Closes] = {}
+    for symbol in symbols:
+        frame = fdr.DataReader(symbol.lstrip("^"), start)
+        out[symbol] = [(ts.date(), float(v)) for ts, v in frame["Close"].items()]
+    return out
+
+
 def fetch_closes_yahoo(symbols: list[str]) -> dict[str, Closes]:
     import yfinance as yf
 
@@ -123,13 +157,35 @@ def fetch_kimchi_state() -> object:
     return response.json()
 
 
-def build_snapshot(fetch_closes: Callable[[list[str]], dict[str, Closes]], fetch_state: Callable[[], object], now: datetime) -> dict:
+def apply_kr_fallback(closes: dict[str, Closes], fetch_kr_fallback: Callable[[list[str]], dict[str, Closes]], now: datetime) -> int:
+    """KR 지수만 보조 원천으로 보완한다. 보조 원천 실패는 1순위 결과를 그대로 둔다. 보완한 지수 수를 돌려준다.
+
+    보조 원천은 KST 오늘 이전 봉만 쓴다 — 장중 수동 실행에서 미완성 봉이 끼지 않게."""
+    today_kst = (now.astimezone(timezone.utc) + KST_OFFSET).date()
+    try:
+        extra = fetch_kr_fallback(list(KR_FALLBACK_SYMBOLS))
+    except Exception as exc:
+        print(f"market_snapshot: kr fallback unavailable ({type(exc).__name__})")
+        return 0
+    used = 0
+    for symbol in KR_FALLBACK_SYMBOLS:
+        merged, ok = merge_kr_fallback(closes.get(symbol, []), extra.get(symbol, []), before=today_kst)
+        if ok:
+            closes[symbol] = merged
+            used += 1
+    return used
+
+
+def build_snapshot(fetch_closes: Callable[[list[str]], dict[str, Closes]], fetch_state: Callable[[], object], now: datetime,
+                   fetch_kr_fallback: Callable[[list[str]], dict[str, Closes]] | None = None) -> dict:
     symbols = [i.symbol for i in INSTRUMENTS]
     try:
         closes = fetch_closes(symbols)
     except Exception as exc:  # 원천 전면 실패도 스냅숏은 만든다(PA 가 UNUSABLE 로 판정)
         print(f"market_snapshot: closes unavailable ({type(exc).__name__})")
         closes = {}
+    if fetch_kr_fallback is not None:
+        print(f"market_snapshot: kr_fallback={apply_kr_fallback(closes, fetch_kr_fallback, now)}")
     try:
         kimchi = kimchi_from_state(fetch_state())
     except Exception as exc:
@@ -155,7 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="public market snapshot for the PA morning briefing")
     parser.add_argument("--out", default="snapshot.json")
     args = parser.parse_args(argv)
-    snapshot = build_snapshot(fetch_closes_yahoo, fetch_kimchi_state, datetime.now(timezone.utc))
+    snapshot = build_snapshot(fetch_closes_yahoo, fetch_kimchi_state, datetime.now(timezone.utc),
+                              fetch_kr_fallback=fetch_kr_index_fdr)
     write_snapshot(snapshot, Path(args.out))
     filled = sum(1 for i in snapshot["instruments"] if i["close"] is not None)
     # 공개 로그에는 개수만 남긴다(값은 artifact 에만)
