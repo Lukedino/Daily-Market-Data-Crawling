@@ -138,3 +138,12 @@ def test_kr_daily_dry_run_flag_is_only_added_for_literal_true(step, mode, dry_ru
     assert done.returncode == 0, done.stderr
     expected = ["main.py", "--mode", mode, "--upload-drive"] + (["--dry-run"] if dry_run == "true" else [])
     assert _args(done) == expected
+
+
+def test_full_drive_oauth_issuance_script_is_gone():
+    """Drive 전체 범위 OAuth 토큰을 새로 발급하던 예전 스크립트를 없앤다(2026-W50 낮음 setup_oauth.py:29).
+    운영은 서비스 계정만 쓴다. 이미 발급된 토큰의 폐기는 사용자 조치(C5)다."""
+    root = WORKFLOW_DIR.parent.parent
+    assert not (root / "scripts" / "setup_oauth.py").exists()
+    for path in list(root.glob("*.py")) + list((root / "data").glob("*.py")) + list((root / "scripts").glob("*.py")):
+        assert "setup_oauth" not in path.read_text(encoding="utf-8"), path.name
