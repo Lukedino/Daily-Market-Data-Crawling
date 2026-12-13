@@ -6,8 +6,8 @@ data/drive_uploader.py — Google Drive 업로드/다운로드
   2. Service Account (GOOGLE_APPLICATION_CREDENTIALS 환경변수) — Shared Drive 전용
 
 ⚠️  Service Account는 일반 My Drive 폴더에 새 파일을 생성할 수 없습니다.
-    개인 구글 계정 사용자는 OAuth2 토큰을 사용하세요.
-    최초 설정: py -3.12 scripts/setup_oauth.py
+    (OAuth2 경로는 예전 호환용으로만 남아 있다. Actions 는 서비스 계정만 쓴다.
+     Drive 전체 범위 토큰을 발급하던 예전 OAuth 설정 스크립트는 2026-12-13 보안 점검으로 삭제했다.)
 
 대상 폴더: GDRIVE_FOLDER_ID 환경변수 (루트 폴더)
 

@@ -36,8 +36,8 @@ jobs:
     timeout-minutes: 180   # KR 재무(DART 1000종목, 2026-09-03 신설)로 35분→106~120분. 120이면 여유 0~15분이라 DART 가 느린 날 타임아웃
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -50,19 +50,27 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
           GDRIVE_LUKE_PICKS_FILE_ID:   ${{ secrets.GDRIVE_LUKE_PICKS_FILE_ID }}
           DART_API_KEY:                ${{ secrets.DART_API_KEY }}
+          # 입력은 run: 에 직접 보간하지 않고 env 로 받아 허용값을 확인한다(2026-W50 보안 점검).
+          MARKET:                      ${{ inputs.market || 'all' }}
+          DRY_RUN:                     ${{ inputs.dry_run || 'false' }}
         run: |
-          ARGS="--mode financials-update --upload-drive --market ${{ inputs.market || 'all' }}"
-          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
-          python main.py $ARGS
+          set -euo pipefail
+          case "$MARKET" in
+            all|us|crypto|kr) ;;
+            *) echo "invalid market input"; exit 1 ;;
+          esac
+          ARGS=(--mode financials-update --upload-drive --market "$MARKET")
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          python main.py "${ARGS[@]}"
       - name: Upload log
         if: always()
         # 아티팩트 서비스가 딸꾹하면(FinalizeArtifact 403 등) 이 스텝 실패로 잡 전체가
         # failure 가 되고, 아래 실패 알림이 '주문/수집이 실패했다'고 단정해 오보를 낸다.
         # 2026-09-09 실측: 주문 스텝은 success 인데 업로드 403 하나로 '🚨 주문 실패'
         # 알림이 갔다. 로그 보존은 부수 기능이라 본 작업의 성패를 대변하면 안 된다.
-        # (업로드가 실패해도 GHA 화면의 인라인 로그는 90일 남는다.)
+        # (업로드가 실패해도 GHA 화면의 인라인 로그는 저장소 보존 기간(30일) 동안 남는다.)
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: financials-log-${{ github.run_id }}
           path: collection.log

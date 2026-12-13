@@ -27,8 +27,8 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -39,10 +39,13 @@ jobs:
         env:
           GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          # 입력은 run: 에 직접 보간하지 않고 env 로 받는다(2026-W50 보안 점검).
+          DRY_RUN:                     ${{ inputs.dry_run || 'false' }}
         run: |
-          ARGS="--mode kr-daily --upload-drive"
-          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
-          python main.py $ARGS
+          set -euo pipefail
+          ARGS=(--mode kr-daily --upload-drive)
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          python main.py "${ARGS[@]}"
       - name: KR Index Daily
         id: kr_index
         # KR 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 증분 — data/kr_index.py (2026-12-06, 신호 원장 벤치마크).
@@ -53,19 +56,21 @@ jobs:
         env:
           GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          DRY_RUN:                     ${{ inputs.dry_run || 'false' }}
         run: |
-          ARGS="--mode kr-index-daily --upload-drive"
-          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
-          python main.py $ARGS
+          set -euo pipefail
+          ARGS=(--mode kr-index-daily --upload-drive)
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          python main.py "${ARGS[@]}"
       - name: Upload log
         if: always()
         # 아티팩트 서비스가 딸꾹하면(FinalizeArtifact 403 등) 이 스텝 실패로 잡 전체가
         # failure 가 되고, 아래 실패 알림이 '주문/수집이 실패했다'고 단정해 오보를 낸다.
         # 2026-09-09 실측: 주문 스텝은 success 인데 업로드 403 하나로 '🚨 주문 실패'
         # 알림이 갔다. 로그 보존은 부수 기능이라 본 작업의 성패를 대변하면 안 된다.
-        # (업로드가 실패해도 GHA 화면의 인라인 로그는 90일 남는다.)
+        # (업로드가 실패해도 GHA 화면의 인라인 로그는 저장소 보존 기간(30일) 동안 남는다.)
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kr-daily-log-${{ github.run_id }}
           path: collection.log

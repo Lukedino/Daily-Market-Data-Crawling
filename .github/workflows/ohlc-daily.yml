@@ -33,8 +33,8 @@ jobs:
     timeout-minutes: 60   # yfinance 배치 재시도(백오프) 최악의 경우 대비 여유 확보
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -68,9 +68,9 @@ jobs:
         # failure 가 되고, 아래 실패 알림이 '주문/수집이 실패했다'고 단정해 오보를 낸다.
         # 2026-09-09 실측: 주문 스텝은 success 인데 업로드 403 하나로 '🚨 주문 실패'
         # 알림이 갔다. 로그 보존은 부수 기능이라 본 작업의 성패를 대변하면 안 된다.
-        # (업로드가 실패해도 GHA 화면의 인라인 로그는 90일 남는다.)
+        # (업로드가 실패해도 GHA 화면의 인라인 로그는 저장소 보존 기간(30일) 동안 남는다.)
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ohlc-daily-log-${{ github.run_id }}
           path: collection.log
