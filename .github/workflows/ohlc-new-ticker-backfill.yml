@@ -60,6 +60,8 @@ jobs:
         with:
           name: ohlc-new-ticker-backfill-log-${{ github.run_id }}
           path: collection.log
+          # 공개 저장소 아티팩트는 로그인한 누구나 받는다 — 기본 90일 대신 짧게(2026-W50 보안 점검).
+          retention-days: 14
       - name: Cleanup credentials
         if: always()
         run: rm -f gdrive_creds.json

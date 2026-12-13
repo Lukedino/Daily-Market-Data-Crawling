@@ -50,10 +50,18 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
           GDRIVE_LUKE_PICKS_FILE_ID:   ${{ secrets.GDRIVE_LUKE_PICKS_FILE_ID }}
           DART_API_KEY:                ${{ secrets.DART_API_KEY }}
+          # 입력은 run: 에 직접 보간하지 않고 env 로 받아 허용값을 확인한다(2026-W50 보안 점검).
+          MARKET:                      ${{ inputs.market || 'all' }}
+          DRY_RUN:                     ${{ inputs.dry_run || 'false' }}
         run: |
-          ARGS="--mode financials-update --upload-drive --market ${{ inputs.market || 'all' }}"
-          ${{ inputs.dry_run || 'false' }} && ARGS="$ARGS --dry-run"
-          python main.py $ARGS
+          set -euo pipefail
+          case "$MARKET" in
+            all|us|crypto|kr) ;;
+            *) echo "invalid market input"; exit 1 ;;
+          esac
+          ARGS=(--mode financials-update --upload-drive --market "$MARKET")
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          python main.py "${ARGS[@]}"
       - name: Upload log
         if: always()
         # 아티팩트 서비스가 딸꾹하면(FinalizeArtifact 403 등) 이 스텝 실패로 잡 전체가
