@@ -194,6 +194,7 @@ def test_daily_still_fails_when_stored_rows_cannot_cover_the_gap(db, skip):
 
 
 NEW_DAY = date(2024, 2, 19)
+NEXT_MORNING = datetime(2024, 2, 20, 6, 30, tzinfo=KST)      # 오늘(02-20)은 아직 요구하지 않는다
 
 
 def _fallback(**kw):
@@ -211,7 +212,7 @@ def test_daily_fills_new_day_from_matching_fallback(db, caplog, skip):
     _seed()
     before = _stored().set_index(["Ticker", "Date"])
     with caplog.at_level("WARNING"):
-        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=skip), now_kst=_late(NEW_DAY), fallback=_fallback())
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=skip), now_kst=NEXT_MORNING, fallback=_fallback())
     after = _stored().set_index(["Ticker", "Date"])
     pd.testing.assert_frame_equal(after.loc[before.index], before)
     expected = make_fetcher()
@@ -234,7 +235,7 @@ def test_untrusted_fallback_saves_nothing(db, caplog, fallback, event):
     _seed()
     before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
     with caplog.at_level("WARNING"), pytest.raises(kr_index.KrIndexError):
-        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(NEW_DAY),
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=NEXT_MORNING,
                            fallback=fallback)
     assert event is None or event in [r.message for r in caplog.records]
     assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
@@ -245,7 +246,8 @@ def test_fallback_limit(db, new_days, ok):
     _seed()
     days = [date(2024, 2, 19), date(2024, 2, 20), date(2024, 2, 21)][:new_days]
     run = lambda: kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(*days)),
-                                     now_kst=_late(days[-1]), fallback=_fallback())
+                                     now_kst=datetime(2024, 2, days[-1].day + 1, 6, 30, tzinfo=KST),
+                                     fallback=_fallback())
     if ok:
         run()
         assert set(days) <= set(_stored()["Date"])
@@ -253,6 +255,58 @@ def test_fallback_limit(db, new_days, ok):
         with pytest.raises(kr_index.KrIndexError) as error:
             run()
         assert error.value.code == "kr_index_incomplete"
+
+
+def test_fallback_never_fills_today(db):
+    """보조 원천의 당일 행은 장중 값일 수 있다 — 겹치는 날이 모두 맞아도 믿지 않는다."""
+    _seed()
+    before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(NEW_DAY),
+                           fallback=_fallback())
+    assert error.value.code == "kr_index_incomplete"
+    assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
+
+
+@pytest.mark.parametrize("overlap, ok", [(3, True), (2, False)])
+def test_fallback_needs_minimum_overlap(db, overlap, ok):
+    _seed()
+    full = _fallback()
+    keep = krx_calendar.trading_days(date(2024, 2, 1), date(2024, 2, 16))[-overlap:] + [NEW_DAY]
+
+    def short(*a):
+        frame = full(*a)
+        return frame[[stamp.date() in keep for stamp in frame.index]]
+    run = lambda: kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)),
+                                     now_kst=NEXT_MORNING, fallback=short)
+    if ok:
+        run()
+        assert NEW_DAY in set(_stored()["Date"])
+    else:
+        with pytest.raises(kr_index.KrIndexError):
+            run()
+
+
+def test_one_differing_overlap_day_rejects_the_fallback(db):
+    _seed()
+    full = _fallback()
+
+    def one_off(*a):
+        frame = full(*a)
+        frame.loc[pd.Timestamp(2024, 2, 14), "Close"] *= 1.001
+        return frame
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=NEXT_MORNING,
+                           fallback=one_off)
+    assert error.value.code == "kr_index_incomplete"
+
+
+def test_failing_fallback_is_logged_and_saves_nothing(db, caplog):
+    _seed()
+    with caplog.at_level("WARNING"), pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=NEXT_MORNING)
+    assert error.value.code == "kr_index_incomplete"
+    assert "kr_index_fallback_failed" in [r.message for r in caplog.records]
 
 
 def test_backfill_does_not_use_fallback(db, monkeypatch):

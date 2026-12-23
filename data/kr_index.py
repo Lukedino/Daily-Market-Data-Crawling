@@ -21,7 +21,8 @@ data/kr_index.py — KR 시장 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 수집
      봉(미완성)을 저장하지 않는다. 증분은 예외가 하나 있다 — 이미 검증해 저장한 날이 원천에서만
      빠졌으면(야후가 지난 봉을 빈 값으로 돌려줌, 2026-12-23 에 12-22 가 그랬다) 저장본을 그대로 쓴다.
      다시 받는 구간에서 STORED_FILL_MAX_SESSIONS 일까지만이다. 저장본에도 없는 새 날은 보조 원천(FDR `KS11`·`KQ11`)으로 채운다 — 겹치는 날 종가가
-     모두 0.05% 안에서 같을 때만, FALLBACK_FILL_MAX_SESSIONS 일까지. 아니면 여전히 실패다.
+     모두 0.05% 안에서 같을 때만, FALLBACK_FILL_MAX_SESSIONS 일까지. FDR 지수는 GitHub 캐시
+     (fdr_krx_data_cache)라 당일 행이 장중 값일 수 있어 오늘(KST)은 채우지 않는다. 아니면 여전히 실패다.
   4) 가격 기준: 저장본과 겹치는 날짜의 종가가 0.05% 넘게 다르면 `kr_index_basis_mismatch`
      (지수 과거값은 바뀌지 않아야 한다 — 바뀌면 공급자 쪽 기준 변경이라 사람이 본다).
      저장본의 마지막 날짜는 장 마감 직후 값이 사후 수정될 수 있어 면제한다.
@@ -84,7 +85,7 @@ def _yf_history(symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
 
 
 def _fdr_history(symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
-    """보조 원천 일봉 1종목. 거래량은 야후와 단위가 달라(주 / 천 주) 싣지 않는다 → 저장 시 NaN."""
+    """보조 원천 일봉 1종목. 거래량은 야후와 자릿수가 달라(2026-12 실측 약 1,000배) 싣지 않는다 → 저장 시 NaN."""
     import FinanceDataReader as fdr
     frame = fdr.DataReader(symbol.lstrip("^"), start.isoformat(),
                            (end_exclusive - timedelta(days=1)).isoformat())
@@ -230,16 +231,16 @@ def keep_stored_sessions(raw: pd.DataFrame, start: date, end: date) -> pd.DataFr
 
 
 def fill_from_fallback(raw: pd.DataFrame, start: date, end: date,
-                       fallback: Optional[Fetcher] = None) -> pd.DataFrame:
+                       today: date, fallback: Optional[Fetcher] = None) -> pd.DataFrame:
     """원천과 저장본 모두에 없는 거래일을 보조 원천으로 채우고 등락률을 다시 계산한다.
 
-    한도를 넘거나, 보조 원천이 실패하거나, 겹치는 날 종가가 어긋나면 아무것도 채우지 않는다
+    오늘이 빠졌거나(당일 행은 장중 값일 수 있다), 한도를 넘거나, 보조 원천이 실패하거나, 겹치는 날 종가가 어긋나면 아무것도 채우지 않는다
     → validate_complete 가 실패시킨다.
     """
     present = set(zip(raw["Ticker"], raw["Date"]))
     missing = {(symbol, day) for day in required_sessions(start, end) for symbol in TICKERS} - present
     days = sorted({day for _, day in missing})
-    if not days or len(days) > FALLBACK_FILL_MAX_SESSIONS:
+    if not days or days[-1] >= today or len(days) > FALLBACK_FILL_MAX_SESSIONS:
         return raw
     fallback = fallback or _fdr_history
     frames = []
@@ -321,7 +322,7 @@ def collect_range(start: date, end: date, *, upload: bool,
         logger.warning("kr_index_closed_rows_excluded", extra={"public_metrics": {"kr_rows_dropped": dropped}})
     if keep_stored:
         raw = keep_stored_sessions(raw, start, end)
-        raw = fill_from_fallback(raw, start, end, fallback)
+        raw = fill_from_fallback(raw, start, end, now_kst.date(), fallback)
     df = raw[(raw["Date"] >= start) & (raw["Date"] <= end)].reset_index(drop=True)
 
     # 3) 검증 — 값 · 완결성 · 기준
