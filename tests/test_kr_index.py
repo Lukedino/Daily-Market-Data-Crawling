@@ -53,6 +53,10 @@ def db(tmp_path, monkeypatch):
         raise AssertionError("Drive 접근 금지")
     monkeypatch.setattr(ohlc_db, "download_year_state", no_drive)
     monkeypatch.setattr(ohlc_db, "upload_years", no_drive)
+
+    def no_fallback(*a):
+        raise ConnectionError("보조 원천 없음")
+    monkeypatch.setattr(kr_index, "_fdr_history", no_fallback)
     return tmp_path
 
 
@@ -189,6 +193,76 @@ def test_daily_still_fails_when_stored_rows_cannot_cover_the_gap(db, skip):
     assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
 
 
+NEW_DAY = date(2024, 2, 19)
+
+
+def _fallback(**kw):
+    base = make_fetcher(**kw)
+
+    def fetcher(symbol, start, end_exclusive):
+        frame = base(symbol, start, end_exclusive)
+        return frame.drop(columns="Volume").tz_localize(None) if len(frame) else frame
+    return fetcher
+
+
+@pytest.mark.parametrize("skip", [_both(NEW_DAY), {("^KQ11", NEW_DAY)}, _both(date(2024, 2, 16), NEW_DAY)])
+def test_daily_fills_new_day_from_matching_fallback(db, caplog, skip):
+    """2026-12-24: 야후가 12-22 에 이어 저장본에 없는 12-23 도 비워 줬다."""
+    _seed()
+    before = _stored().set_index(["Ticker", "Date"])
+    with caplog.at_level("WARNING"):
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=skip), now_kst=_late(NEW_DAY), fallback=_fallback())
+    after = _stored().set_index(["Ticker", "Date"])
+    pd.testing.assert_frame_equal(after.loc[before.index], before)
+    expected = make_fetcher()
+    for symbol in kr_index.TICKERS:
+        row, want = after.loc[(symbol, NEW_DAY)], expected(symbol, NEW_DAY, date(2024, 2, 20)).iloc[0]
+        assert [row[c] for c in ("Open", "High", "Low", "Close")] == [want[c] for c in ("Open", "High", "Low", "Close")]
+        assert pd.isna(row["Volume"]) == ((symbol, NEW_DAY) in skip)
+        assert row["ChangesRatio"] == pytest.approx((row["Close"] / after.at[(symbol, date(2024, 2, 16)), "Close"] - 1) * 100)
+    used = [r for r in caplog.records if r.message == "kr_index_fallback_used"]
+    assert [r.public_metrics for r in used] == [{"kr_date": NEW_DAY.isoformat(), "kr_dates": 1}]
+
+
+@pytest.mark.parametrize("fallback, event", [
+    (_fallback(shift=5.0), "kr_index_fallback_mismatch"),
+    (lambda *a: pd.DataFrame(), "kr_index_fallback_mismatch"),                 # 대조할 날이 없다
+    (_fallback(skip=_both(NEW_DAY)), None),                                      # 보조 원천에도 없는 날
+    (_fallback(bad={("^KS11", NEW_DAY)}), None),                                 # 채운 봉도 값 검증을 받는다
+])
+def test_untrusted_fallback_saves_nothing(db, caplog, fallback, event):
+    _seed()
+    before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
+    with caplog.at_level("WARNING"), pytest.raises(kr_index.KrIndexError):
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(NEW_DAY),
+                           fallback=fallback)
+    assert event is None or event in [r.message for r in caplog.records]
+    assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
+
+
+@pytest.mark.parametrize("new_days, ok", [(2, True), (3, False)])
+def test_fallback_limit(db, new_days, ok):
+    _seed()
+    days = [date(2024, 2, 19), date(2024, 2, 20), date(2024, 2, 21)][:new_days]
+    run = lambda: kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(*days)),
+                                     now_kst=_late(days[-1]), fallback=_fallback())
+    if ok:
+        run()
+        assert set(days) <= set(_stored()["Date"])
+    else:
+        with pytest.raises(kr_index.KrIndexError) as error:
+            run()
+        assert error.value.code == "kr_index_incomplete"
+
+
+def test_backfill_does_not_use_fallback(db, monkeypatch):
+    monkeypatch.setattr(kr_index, "_fdr_history", _fallback())
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_backfill(date(2024, 2, 1), NEW_DAY, upload=False,
+                              fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(NEW_DAY))
+    assert error.value.code == "kr_index_incomplete"
+
+
 def test_basis_is_still_checked_when_a_stored_session_is_kept(db):
     _seed()
     with pytest.raises(kr_index.KrIndexError) as error:
@@ -262,7 +336,8 @@ def test_codes_events_and_source_are_public():
         assert code in execution_safety._ERROR_CODES
     assert "kr_index.py" in execution_safety._SOURCES
     assert "kr_index_saved" in execution_safety._EVENTS
-    assert "kr_index_stored_sessions_kept" in execution_safety._EVENTS
+    assert {"kr_index_stored_sessions_kept", "kr_index_fallback_used", "kr_index_fallback_failed",
+            "kr_index_fallback_mismatch"} <= execution_safety._EVENTS
 
 
 def test_cli_modes_and_drive_path_are_registered():

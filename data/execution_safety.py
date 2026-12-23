@@ -73,6 +73,7 @@ _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "kr_official_settled", "kr_official_absent", "kr_official_failed",
            "kr_official_stale", "kr_official_planned", "kr_closed_sessions_dropped",
            "kr_index_up_to_date", "kr_index_closed_rows_excluded", "kr_index_saved", "kr_index_stored_sessions_kept",
+           "kr_index_fallback_used", "kr_index_fallback_failed", "kr_index_fallback_mismatch",
            "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed"}
 # Every snake_case code raised anywhere in data/, scripts/ and main.py. A code that is
 # missing here is silently dropped from the artifact, so a failure shows as a bare
