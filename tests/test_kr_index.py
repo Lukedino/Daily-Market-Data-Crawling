@@ -154,6 +154,19 @@ def test_daily_keeps_stored_session_missing_from_source(db, caplog, gap):
     assert [r.public_metrics for r in kept] == [{"kr_date": gap.isoformat(), "kr_dates": 1}]
 
 
+def test_daily_keeps_exactly_the_limit_of_stored_sessions(db, caplog):
+    _seed()
+    before = _stored().set_index(["Ticker", "Date"])
+    gaps = (date(2024, 2, 14), date(2024, 2, 15))
+    with caplog.at_level("WARNING"):
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(*gaps)), now_kst=_late(date(2024, 2, 19)))
+    after = _stored().set_index(["Ticker", "Date"])
+    pd.testing.assert_frame_equal(after.loc[before.index], before)
+    assert all((symbol, date(2024, 2, 19)) in after.index for symbol in kr_index.TICKERS)
+    kept = [r for r in caplog.records if r.message == "kr_index_stored_sessions_kept"]
+    assert [r.public_metrics["kr_dates"] for r in kept] == [2]
+
+
 def test_gap_just_before_the_window_does_not_change_stored_ratio(db):
     _seed()
     before = _stored().set_index(["Ticker", "Date"])
