@@ -20,7 +20,9 @@ data/kr_index.py — KR 시장 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 수집
      `kr_index_incomplete`. 오늘 세션은 KST 18:00 이후 실행에서만 요구하고, 그 전 실행은 오늘
      봉(미완성)을 저장하지 않는다. 증분은 예외가 하나 있다 — 이미 검증해 저장한 날이 원천에서만
      빠졌으면(야후가 지난 봉을 빈 값으로 돌려줌, 2026-12-23 에 12-22 가 그랬다) 저장본을 그대로 쓴다.
-     다시 받는 구간에서 STORED_FILL_MAX_SESSIONS 일까지만이고, 저장본에 없는 날은 여전히 실패다.
+     다시 받는 구간에서 STORED_FILL_MAX_SESSIONS 일까지만이다. 저장본에도 없는 새 날은 보조 원천(FDR `KS11`·`KQ11`)으로 채운다 — 겹치는 날 종가가
+     모두 0.05% 안에서 같을 때만, FALLBACK_FILL_MAX_SESSIONS 일까지. FDR 지수는 GitHub 캐시
+     (fdr_krx_data_cache)라 확정 전 행이 장중 값일 수 있어 다음 날 06:00 KST 뒤에만 채운다. 아니면 여전히 실패다.
   4) 가격 기준: 저장본과 겹치는 날짜의 종가가 0.05% 넘게 다르면 `kr_index_basis_mismatch`
      (지수 과거값은 바뀌지 않아야 한다 — 바뀌면 공급자 쪽 기준 변경이라 사람이 본다).
      저장본의 마지막 날짜는 장 마감 직후 값이 사후 수정될 수 있어 면제한다.
@@ -51,6 +53,9 @@ TICKERS = ("^KS11", "^KQ11")          # KOSPI, KOSDAQ 가격 지수(야후 기�
 BACKFILL_DEFAULT_START = date(2024, 1, 1)
 DAILY_REFETCH_SESSIONS = 5             # 증분 때 마지막 저장일 앞으로 다시 받는 거래일 수
 STORED_FILL_MAX_SESSIONS = 2           # 원천에서 빠진 날을 저장본으로 채우는 한도(나머지 날로 가격 기준을 대조해야 한다)
+FALLBACK_FILL_MAX_SESSIONS = 2         # 원천·저장본 모두에 없는 날을 보조 원천으로 채우는 한도
+FALLBACK_SETTLED_HOUR = 6              # 보조 원천의 봉은 다음 날 이 시각(KST) 뒤에만 믿는다(확정 실측: 늦으면 04:06)
+FALLBACK_MIN_OVERLAP = 3               # 보조 원천을 믿기 위해 종가를 대조해야 하는 지수별 최소 날짜 수
 PRICE_BASIS_REL_TOL = 5e-4             # 0.05%
 TODAY_REQUIRED_FROM_KST_HOUR = 18      # 이 시각(KST) 이후 실행이면 오늘 세션도 요구한다
 _FETCH_BUFFER_DAYS = 14                # ChangesRatio 첫날 계산용 앞쪽 여유(달력일)
@@ -78,6 +83,14 @@ def _yf_history(symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
     return yf.Ticker(symbol).history(start=start.isoformat(), end=end_exclusive.isoformat(),
                                      interval="1d", auto_adjust=True, actions=False,
                                      raise_errors=True)
+
+
+def _fdr_history(symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
+    """보조 원천 일봉 1종목. 거래량은 야후와 자릿수가 달라(2026-12 실측 약 1,000배) 싣지 않는다 → 저장 시 NaN."""
+    import FinanceDataReader as fdr
+    frame = fdr.DataReader(symbol.lstrip("^"), start.isoformat(),
+                           (end_exclusive - timedelta(days=1)).isoformat())
+    return frame[["Open", "High", "Low", "Close"]]
 
 
 Fetcher = Callable[[str, date, date], pd.DataFrame]
@@ -218,6 +231,44 @@ def keep_stored_sessions(raw: pd.DataFrame, start: date, end: date) -> pd.DataFr
     return out
 
 
+def fill_from_fallback(raw: pd.DataFrame, start: date, end: date,
+                       now_kst: datetime, fallback: Optional[Fetcher] = None) -> pd.DataFrame:
+    """원천과 저장본 모두에 없는 거래일을 보조 원천으로 채우고 등락률을 다시 계산한다.
+
+    빠진 날이 아직 확정 전이거나(다음 날 06:00 KST 전의 행은 장중 값일 수 있다), 한도를 넘거나, 보조 원천이 실패하거나, 겹치는 날 종가가 어긋나면 아무것도 채우지 않는다
+    → validate_complete 가 실패시킨다.
+    """
+    present = set(zip(raw["Ticker"], raw["Date"]))
+    missing = {(symbol, day) for day in required_sessions(start, end) for symbol in TICKERS} - present
+    days = sorted({day for _, day in missing})
+    unsettled_from = (now_kst - timedelta(hours=FALLBACK_SETTLED_HOUR)).date()
+    if not days or days[-1] >= unsettled_from or len(days) > FALLBACK_FILL_MAX_SESSIONS:
+        return raw
+    fallback = fallback or _fdr_history
+    frames = []
+    for symbol in sorted({symbol for symbol, _ in missing}):
+        try:
+            other = normalize(fallback(symbol, start - timedelta(days=_FETCH_BUFFER_DAYS),
+                                       end + timedelta(days=1)), symbol)
+        except Exception:
+            logger.warning("kr_index_fallback_failed")
+            return raw
+        ours = raw[raw["Ticker"] == symbol].set_index("Date")["Close"].astype(float)
+        theirs = other.set_index("Date")["Close"].astype(float)
+        common = ours.index.intersection(theirs.index)
+        if len(common) < FALLBACK_MIN_OVERLAP or not all(
+                math.isclose(ours.at[day], theirs.at[day], rel_tol=PRICE_BASIS_REL_TOL) for day in common):
+            logger.warning("kr_index_fallback_mismatch")
+            return raw
+        frames.append(other[[(symbol, day) in missing for day in other["Date"]]])
+    logger.warning("kr_index_fallback_used", extra={"public_metrics": {
+        "kr_date": days[0].isoformat(), "kr_dates": len(days)}})
+    out = pd.concat([raw, *frames], ignore_index=True)
+    out = out.sort_values(["Ticker", "Date"]).reset_index(drop=True)
+    out["ChangesRatio"] = out.groupby("Ticker")["Close"].pct_change() * 100
+    return out
+
+
 def validate_basis(df: pd.DataFrame) -> int:
     """저장본과 겹치는 날짜의 종가 대조. 반환: 비교한 행 수."""
     compared = 0
@@ -248,7 +299,8 @@ def validate_basis(df: pd.DataFrame) -> int:
 
 def collect_range(start: date, end: date, *, upload: bool,
                   fetcher: Optional[Fetcher] = None, now_kst: Optional[datetime] = None,
-                  uploader=None, keep_stored: bool = False) -> dict:
+                  uploader=None, keep_stored: bool = False,
+                  fallback: Optional[Fetcher] = None) -> dict:
     """[start, end] 를 수집·검증·저장(·게시). 오늘 미완성 봉은 저장하지 않는다.
 
     반환: {"start", "end", "rows", "sessions", "years", "compared"}
@@ -272,6 +324,7 @@ def collect_range(start: date, end: date, *, upload: bool,
         logger.warning("kr_index_closed_rows_excluded", extra={"public_metrics": {"kr_rows_dropped": dropped}})
     if keep_stored:
         raw = keep_stored_sessions(raw, start, end)
+        raw = fill_from_fallback(raw, start, end, now_kst, fallback)
     df = raw[(raw["Date"] >= start) & (raw["Date"] <= end)].reset_index(drop=True)
 
     # 3) 검증 — 값 · 완결성 · 기준
@@ -316,7 +369,8 @@ def daily_start(last_saved: date) -> date:
 
 
 def run_daily(*, upload: bool, fetcher: Optional[Fetcher] = None,
-              now_kst: Optional[datetime] = None, uploader=None) -> dict:
+              now_kst: Optional[datetime] = None, uploader=None,
+              fallback: Optional[Fetcher] = None) -> dict:
     """증분: 마지막 저장일 앞 5거래일 ~ 오늘(18:00 KST 전이면 어제)."""
     now_kst = now_kst or kst_now()
     today = now_kst.date()
@@ -328,7 +382,7 @@ def run_daily(*, upload: bool, fetcher: Optional[Fetcher] = None,
         # 백필 전이다 — 증분이 1년치를 몰래 받지 않게 멈추고 사람에게 백필을 요구한다.
         raise KrIndexError("kr_index_baseline_absent")
     return collect_range(daily_start(last_saved), today, upload=upload, fetcher=fetcher,
-                         now_kst=now_kst, uploader=uploader, keep_stored=True)
+                         now_kst=now_kst, uploader=uploader, keep_stored=True, fallback=fallback)
 
 
 def run_backfill(start: date, end: Optional[date] = None, *, upload: bool,

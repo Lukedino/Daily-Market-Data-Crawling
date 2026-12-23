@@ -196,7 +196,7 @@ Market | MarketId | Rank | Date
 검증 실패는 저장·게시 0 + 고정 코드: `kr_index_source_failed`·`kr_index_values_invalid`·`kr_index_incomplete`(KRX 거래일마다 두 지수 필수, 오늘은 18:00 KST 이후만)·
 `kr_index_basis_mismatch`(저장본 종가 0.05% 대조, 마지막 저장일 면제)·`kr_index_slot_absent`(업로드할 연도 슬롯이 Drive 에 없음, 수집 전)·`kr_index_baseline_absent`(백필 전 증분).
 
-증분만의 예외(2026-12-23): 이미 저장한 날이 **원천에서만** 빠지면(야후가 지난 봉을 빈 값으로 줌) 저장본을 유지하고 새 날을 받는다 — 다시 받는 구간 전체에서 2거래일까지(한 지수만 빠져도 1일), 로그 `kr_index_stored_sessions_kept`. 유지한 날짜로 나중에 `kr_index_basis_mismatch` 가 나면 저장본이 그날 밤의 잠정값이었는지부터 본다(원천이 뒤늦게 정정값을 준 경우). 저장본에 없는 날이 빠지면 종전대로 `kr_index_incomplete`.
+증분만의 예외(2026-12-23): 이미 저장한 날이 **원천에서만** 빠지면(야후가 지난 봉을 빈 값으로 줌) 저장본을 유지하고 새 날을 받는다 — 다시 받는 구간 전체에서 2거래일까지(한 지수만 빠져도 1일), 로그 `kr_index_stored_sessions_kept`. 유지한 날짜로 나중에 `kr_index_basis_mismatch` 가 나면 저장본이 그날 밤의 잠정값이었는지부터 본다(원천이 뒤늦게 정정값을 준 경우). 저장본에도 없는 새 날은 보조 원천(FDR `KS11`·`KQ11`)으로 2거래일까지 채운다(2026-12-24, 야후가 12-23 봉도 비워 줌) — 지수마다 겹치는 날 3일 이상의 종가가 모두 0.05% 안에서 같을 때만. FDR 지수의 실체는 GitHub `fdr_krx_data_cache` 라 **확정 전 행이 장중 값일 수 있어**(12-23 실측 0.41% 차이, 확정은 늦으면 다음 날 04:06) 다음 날 06:00 KST 뒤에만 채운다 → 23:00 실행에서 야후가 오늘을 비우면 실패하고, 다음 날 06:00 이후의 재실행이 채운다. 채운 날의 거래량은 NaN, 로그 `kr_index_fallback_used`. 보조 원천 실패(`kr_index_fallback_failed`)·불일치(`kr_index_fallback_mismatch`)·한도 초과면 종전대로 `kr_index_incomplete`, 채운 봉의 값이 이상하면 `kr_index_values_invalid`. 백필에는 적용하지 않는다.
 
 **운영 시작 순서(사용자, 1회)**
 1. Drive `[Database] Market Crawling Data/` 에 폴더 `kr_index` 를 만들고 `kr_index_placeholders/kr_index_2024~2030.parquet` 7개 업로드(SA 는 새 파일 생성 불가)
