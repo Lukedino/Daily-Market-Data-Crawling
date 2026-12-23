@@ -18,7 +18,9 @@ data/kr_index.py — KR 시장 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 수집
   2) 값: OHLC 전부 유한·양수, 저가 ≤ 시가·종가 ≤ 고가 → 아니면 `kr_index_values_invalid`.
   3) 완결성: 요청 구간의 **모든 KRX 거래일에 두 지수가 모두** 있어야 한다 → 아니면
      `kr_index_incomplete`. 오늘 세션은 KST 18:00 이후 실행에서만 요구하고, 그 전 실행은 오늘
-     봉(미완성)을 저장하지 않는다.
+     봉(미완성)을 저장하지 않는다. 증분은 예외가 하나 있다 — 이미 검증해 저장한 날이 원천에서만
+     빠졌으면(야후가 지난 봉을 빈 값으로 돌려줌, 2026-12-23 에 12-22 가 그랬다) 저장본을 그대로 쓴다.
+     다시 받는 구간에서 STORED_FILL_MAX_SESSIONS 일까지만이고, 저장본에 없는 날은 여전히 실패다.
   4) 가격 기준: 저장본과 겹치는 날짜의 종가가 0.05% 넘게 다르면 `kr_index_basis_mismatch`
      (지수 과거값은 바뀌지 않아야 한다 — 바뀌면 공급자 쪽 기준 변경이라 사람이 본다).
      저장본의 마지막 날짜는 장 마감 직후 값이 사후 수정될 수 있어 면제한다.
@@ -48,6 +50,7 @@ MARKET = "kr_index"
 TICKERS = ("^KS11", "^KQ11")          # KOSPI, KOSDAQ 가격 지수(야후 기호)
 BACKFILL_DEFAULT_START = date(2024, 1, 1)
 DAILY_REFETCH_SESSIONS = 5             # 증분 때 마지막 저장일 앞으로 다시 받는 거래일 수
+STORED_FILL_MAX_SESSIONS = 2           # 원천에서 빠진 날을 저장본으로 채우는 한도(나머지 날로 가격 기준을 대조해야 한다)
 PRICE_BASIS_REL_TOL = 5e-4             # 0.05%
 TODAY_REQUIRED_FROM_KST_HOUR = 18      # 이 시각(KST) 이후 실행이면 오늘 세션도 요구한다
 _FETCH_BUFFER_DAYS = 14                # ChangesRatio 첫날 계산용 앞쪽 여유(달력일)
@@ -185,6 +188,36 @@ def validate_complete(df: pd.DataFrame, start: date, end: date) -> None:
         raise KrIndexError("kr_index_incomplete")
 
 
+def keep_stored_sessions(raw: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    """원천에서 빠졌지만 저장본에 있는 거래일을 저장본 행으로 채우고 등락률을 다시 계산한다.
+
+    [start, end] 에서 채울 날이 한도를 넘으면 아무것도 채우지 않는다 → validate_complete 가 실패시킨다.
+    start 앞의 여유 구간은 첫날 등락률에만 쓰이므로 한도 없이 채운다.
+    """
+    fetch_start = start - timedelta(days=_FETCH_BUFFER_DAYS)
+    present = set(zip(raw["Ticker"], raw["Date"]))
+    missing = {(symbol, day) for day in required_sessions(fetch_start, end) for symbol in TICKERS} - present
+    if not missing:
+        return raw
+    frames = [ohlc_db.load_year(MARKET, year, strict=True) for year in sorted({day.year for _, day in missing})]
+    frames = [frame for frame in frames if not frame.empty]
+    if not frames:
+        return raw
+    stored = pd.concat(frames, ignore_index=True)
+    stored["Date"] = pd.to_datetime(stored["Date"]).dt.date
+    kept = stored[[key in missing for key in zip(stored["Ticker"], stored["Date"])]]
+    days = sorted({day for day in kept["Date"] if day >= start})
+    if kept.empty or len(days) > STORED_FILL_MAX_SESSIONS:
+        return raw
+    if days:
+        logger.warning("kr_index_stored_sessions_kept", extra={"public_metrics": {
+            "kr_date": days[0].isoformat(), "kr_dates": len(days)}})
+    out = pd.concat([raw, kept[_SCHEMA_COLS]], ignore_index=True)
+    out = out.sort_values(["Ticker", "Date"]).reset_index(drop=True)
+    out["ChangesRatio"] = out.groupby("Ticker")["Close"].pct_change() * 100
+    return out
+
+
 def validate_basis(df: pd.DataFrame) -> int:
     """저장본과 겹치는 날짜의 종가 대조. 반환: 비교한 행 수."""
     compared = 0
@@ -215,7 +248,7 @@ def validate_basis(df: pd.DataFrame) -> int:
 
 def collect_range(start: date, end: date, *, upload: bool,
                   fetcher: Optional[Fetcher] = None, now_kst: Optional[datetime] = None,
-                  uploader=None) -> dict:
+                  uploader=None, keep_stored: bool = False) -> dict:
     """[start, end] 를 수집·검증·저장(·게시). 오늘 미완성 봉은 저장하지 않는다.
 
     반환: {"start", "end", "rows", "sessions", "years", "compared"}
@@ -237,6 +270,8 @@ def collect_range(start: date, end: date, *, upload: bool,
     raw, dropped = drop_closed_rows(raw)
     if dropped:
         logger.warning("kr_index_closed_rows_excluded", extra={"public_metrics": {"kr_rows_dropped": dropped}})
+    if keep_stored:
+        raw = keep_stored_sessions(raw, start, end)
     df = raw[(raw["Date"] >= start) & (raw["Date"] <= end)].reset_index(drop=True)
 
     # 3) 검증 — 값 · 완결성 · 기준
@@ -293,7 +328,7 @@ def run_daily(*, upload: bool, fetcher: Optional[Fetcher] = None,
         # 백필 전이다 — 증분이 1년치를 몰래 받지 않게 멈추고 사람에게 백필을 요구한다.
         raise KrIndexError("kr_index_baseline_absent")
     return collect_range(daily_start(last_saved), today, upload=upload, fetcher=fetcher,
-                         now_kst=now_kst, uploader=uploader)
+                         now_kst=now_kst, uploader=uploader, keep_stored=True)
 
 
 def run_backfill(start: date, end: Optional[date] = None, *, upload: bool,
