@@ -22,7 +22,7 @@ data/kr_index.py — KR 시장 지수(KOSPI ^KS11 · KOSDAQ ^KQ11) 일봉 수집
      빠졌으면(야후가 지난 봉을 빈 값으로 돌려줌, 2026-12-23 에 12-22 가 그랬다) 저장본을 그대로 쓴다.
      다시 받는 구간에서 STORED_FILL_MAX_SESSIONS 일까지만이다. 저장본에도 없는 새 날은 보조 원천(FDR `KS11`·`KQ11`)으로 채운다 — 겹치는 날 종가가
      모두 0.05% 안에서 같을 때만, FALLBACK_FILL_MAX_SESSIONS 일까지. FDR 지수는 GitHub 캐시
-     (fdr_krx_data_cache)라 당일 행이 장중 값일 수 있어 오늘(KST)은 채우지 않는다. 아니면 여전히 실패다.
+     (fdr_krx_data_cache)라 확정 전 행이 장중 값일 수 있어 다음 날 06:00 KST 뒤에만 채운다. 아니면 여전히 실패다.
   4) 가격 기준: 저장본과 겹치는 날짜의 종가가 0.05% 넘게 다르면 `kr_index_basis_mismatch`
      (지수 과거값은 바뀌지 않아야 한다 — 바뀌면 공급자 쪽 기준 변경이라 사람이 본다).
      저장본의 마지막 날짜는 장 마감 직후 값이 사후 수정될 수 있어 면제한다.
@@ -54,6 +54,7 @@ BACKFILL_DEFAULT_START = date(2024, 1, 1)
 DAILY_REFETCH_SESSIONS = 5             # 증분 때 마지막 저장일 앞으로 다시 받는 거래일 수
 STORED_FILL_MAX_SESSIONS = 2           # 원천에서 빠진 날을 저장본으로 채우는 한도(나머지 날로 가격 기준을 대조해야 한다)
 FALLBACK_FILL_MAX_SESSIONS = 2         # 원천·저장본 모두에 없는 날을 보조 원천으로 채우는 한도
+FALLBACK_SETTLED_HOUR = 6              # 보조 원천의 봉은 다음 날 이 시각(KST) 뒤에만 믿는다(확정 실측: 늦으면 04:06)
 FALLBACK_MIN_OVERLAP = 3               # 보조 원천을 믿기 위해 종가를 대조해야 하는 지수별 최소 날짜 수
 PRICE_BASIS_REL_TOL = 5e-4             # 0.05%
 TODAY_REQUIRED_FROM_KST_HOUR = 18      # 이 시각(KST) 이후 실행이면 오늘 세션도 요구한다
@@ -231,16 +232,17 @@ def keep_stored_sessions(raw: pd.DataFrame, start: date, end: date) -> pd.DataFr
 
 
 def fill_from_fallback(raw: pd.DataFrame, start: date, end: date,
-                       today: date, fallback: Optional[Fetcher] = None) -> pd.DataFrame:
+                       now_kst: datetime, fallback: Optional[Fetcher] = None) -> pd.DataFrame:
     """원천과 저장본 모두에 없는 거래일을 보조 원천으로 채우고 등락률을 다시 계산한다.
 
-    오늘이 빠졌거나(당일 행은 장중 값일 수 있다), 한도를 넘거나, 보조 원천이 실패하거나, 겹치는 날 종가가 어긋나면 아무것도 채우지 않는다
+    빠진 날이 아직 확정 전이거나(다음 날 06:00 KST 전의 행은 장중 값일 수 있다), 한도를 넘거나, 보조 원천이 실패하거나, 겹치는 날 종가가 어긋나면 아무것도 채우지 않는다
     → validate_complete 가 실패시킨다.
     """
     present = set(zip(raw["Ticker"], raw["Date"]))
     missing = {(symbol, day) for day in required_sessions(start, end) for symbol in TICKERS} - present
     days = sorted({day for _, day in missing})
-    if not days or days[-1] >= today or len(days) > FALLBACK_FILL_MAX_SESSIONS:
+    unsettled_from = (now_kst - timedelta(hours=FALLBACK_SETTLED_HOUR)).date()
+    if not days or days[-1] >= unsettled_from or len(days) > FALLBACK_FILL_MAX_SESSIONS:
         return raw
     fallback = fallback or _fdr_history
     frames = []
@@ -322,7 +324,7 @@ def collect_range(start: date, end: date, *, upload: bool,
         logger.warning("kr_index_closed_rows_excluded", extra={"public_metrics": {"kr_rows_dropped": dropped}})
     if keep_stored:
         raw = keep_stored_sessions(raw, start, end)
-        raw = fill_from_fallback(raw, start, end, now_kst.date(), fallback)
+        raw = fill_from_fallback(raw, start, end, now_kst, fallback)
     df = raw[(raw["Date"] >= start) & (raw["Date"] <= end)].reset_index(drop=True)
 
     # 3) 검증 — 값 · 완결성 · 기준

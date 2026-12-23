@@ -257,15 +257,24 @@ def test_fallback_limit(db, new_days, ok):
         assert error.value.code == "kr_index_incomplete"
 
 
-def test_fallback_never_fills_today(db):
-    """보조 원천의 당일 행은 장중 값일 수 있다 — 겹치는 날이 모두 맞아도 믿지 않는다."""
+@pytest.mark.parametrize("now", [_late(NEW_DAY), datetime(2024, 2, 20, 0, 30, tzinfo=KST),
+                                 datetime(2024, 2, 20, 5, 59, tzinfo=KST)])
+def test_fallback_never_fills_an_unsettled_day(db, now):
+    """다음 날 06:00 전의 행은 장중 값일 수 있다 — 겹치는 날이 모두 맞아도 믿지 않는다."""
     _seed()
     before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
     with pytest.raises(kr_index.KrIndexError) as error:
-        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(NEW_DAY),
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=now,
                            fallback=_fallback())
     assert error.value.code == "kr_index_incomplete"
     assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
+
+
+def test_fallback_fills_from_six_in_the_morning(db):
+    _seed()
+    kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)),
+                       now_kst=datetime(2024, 2, 20, 6, 0, tzinfo=KST), fallback=_fallback())
+    assert NEW_DAY in set(_stored()["Date"])
 
 
 @pytest.mark.parametrize("overlap, ok", [(3, True), (2, False)])
