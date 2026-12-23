@@ -130,6 +130,68 @@ def test_daily_refetches_recent_sessions_and_appends(db):
     assert result["compared"] > 0
 
 
+def _seed(until=date(2024, 2, 16)):
+    kr_index.run_backfill(date(2024, 1, 15), until, upload=False, fetcher=make_fetcher(), now_kst=_late(until))
+
+
+def _both(*days):
+    return {(symbol, day) for symbol in kr_index.TICKERS for day in days}
+
+
+@pytest.mark.parametrize("gap", [date(2024, 2, 16), date(2024, 2, 14)])
+def test_daily_keeps_stored_session_missing_from_source(db, caplog, gap):
+    """2026-12-23: 야후가 이미 저장된 12-22 를 빈 값으로 돌려줘 새 날까지 막혔다."""
+    _seed()
+    before = _stored().set_index(["Ticker", "Date"])
+    with caplog.at_level("WARNING"):
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(gap)), now_kst=_late(date(2024, 2, 19)))
+    after = _stored().set_index(["Ticker", "Date"])
+    pd.testing.assert_frame_equal(after.loc[before.index], before)     # 저장된 날은 등락률까지 그대로
+    for symbol in kr_index.TICKERS:
+        new, prev = after.at[(symbol, date(2024, 2, 19)), "Close"], after.at[(symbol, date(2024, 2, 16)), "Close"]
+        assert after.at[(symbol, date(2024, 2, 19)), "ChangesRatio"] == pytest.approx((new / prev - 1) * 100)
+    kept = [r for r in caplog.records if r.message == "kr_index_stored_sessions_kept"]
+    assert [r.public_metrics for r in kept] == [{"kr_date": gap.isoformat(), "kr_dates": 1}]
+
+
+def test_gap_just_before_the_window_does_not_change_stored_ratio(db):
+    _seed()
+    before = _stored().set_index(["Ticker", "Date"])
+    # 증분 시작일은 02-08 — 그 앞날이 원천에서 빠져도 02-08 의 등락률이 바뀌면 안 된다.
+    kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(date(2024, 2, 7))), now_kst=_late(date(2024, 2, 19)))
+    pd.testing.assert_frame_equal(_stored().set_index(["Ticker", "Date"]).loc[before.index], before)
+
+
+@pytest.mark.parametrize("skip", [
+    _both(date(2024, 2, 19)),                                                 # 저장본에도 없는 새 날
+    {("^KQ11", date(2024, 2, 19))},                                           # 한 지수만 없는 새 날
+    _both(date(2024, 2, 13), date(2024, 2, 14), date(2024, 2, 15)),           # 한도 초과
+])
+def test_daily_still_fails_when_stored_rows_cannot_cover_the_gap(db, skip):
+    _seed()
+    before = ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes()
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=skip), now_kst=_late(date(2024, 2, 19)))
+    assert error.value.code == "kr_index_incomplete"
+    assert ohlc_db.local_path(kr_index.MARKET, 2024).read_bytes() == before
+
+
+def test_basis_is_still_checked_when_a_stored_session_is_kept(db):
+    _seed()
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(date(2024, 2, 16)), shift=10.0),
+                           now_kst=_late(date(2024, 2, 19)))
+    assert error.value.code == "kr_index_basis_mismatch"
+
+
+def test_backfill_does_not_use_stored_rows(db):
+    _seed()
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_backfill(date(2024, 2, 1), date(2024, 2, 19), upload=False,
+                              fetcher=make_fetcher(skip=_both(date(2024, 2, 14))), now_kst=_late(date(2024, 2, 19)))
+    assert error.value.code == "kr_index_incomplete"
+
+
 def test_daily_without_backfill_refuses(db):
     with pytest.raises(kr_index.KrIndexError) as error:
         kr_index.run_daily(upload=False, fetcher=make_fetcher(), now_kst=_late(date(2024, 2, 20)))
@@ -187,6 +249,7 @@ def test_codes_events_and_source_are_public():
         assert code in execution_safety._ERROR_CODES
     assert "kr_index.py" in execution_safety._SOURCES
     assert "kr_index_saved" in execution_safety._EVENTS
+    assert "kr_index_stored_sessions_kept" in execution_safety._EVENTS
 
 
 def test_cli_modes_and_drive_path_are_registered():
