@@ -140,6 +140,32 @@ def test_kr_daily_dry_run_flag_is_only_added_for_literal_true(step, mode, dry_ru
     assert _args(done) == expected
 
 
+@pytest.mark.skipif(BASH is None, reason="bash 없음")
+@pytest.mark.parametrize("mode,year,read_only,sample,expected", [
+    ("backfill", "2019", "true", "5", ["--mode", "kr-filings-backfill", "--upload-drive", "--year", "2019",
+                                       "--sample", "5", "--plan"]),
+    ("backfill", "2019", "false", "0", ["--mode", "kr-filings-backfill", "--upload-drive", "--year", "2019",
+                                        "--sample", "0"]),
+    ("recent", "", "false", "0", ["--mode", "kr-filings-recent", "--upload-drive"]),
+    ("recent", "", "", "0", ["--mode", "kr-filings-recent", "--upload-drive", "--plan"]),   # 모르는 값은 읽기 전용
+    ("backfill", "", "true", "0", None), ("backfill", "2019; id", "true", "0", None),
+    ("$(id)", "2019", "true", "0", None), ("recent", "", "true", "1; id", None),
+])
+def test_kr_filings_input_handling(mode, year, read_only, sample, expected):
+    script = _run_script(WORKFLOW_DIR / "kr-filings.yml", "KR Filings")
+    done = _execute(script, {"MODE": mode, "YEAR": year, "READ_ONLY": read_only, "SAMPLE": sample})
+    assert (done.returncode == 0) == (expected is not None), done.stderr
+    assert _args(done) == (["main.py", *expected] if expected else [])
+
+
+def test_kr_filings_is_manual_only_and_has_its_own_writer_line():
+    """예약은 주석으로만 있고, 시세 수집이 기다리는 줄에 서지 않는다."""
+    lines = (WORKFLOW_DIR / "kr-filings.yml").read_text(encoding="utf-8").splitlines()
+    active = [line.strip() for line in lines if not line.strip().startswith("#")]
+    assert "workflow_dispatch:" in active and "schedule:" not in active
+    assert "group: daily-market-kr-filings-writer" in active and "cancel-in-progress: false" in active
+
+
 def test_full_drive_oauth_issuance_script_is_gone():
     """Drive 전체 범위 OAuth 토큰을 새로 발급하던 예전 스크립트를 없앤다(2026-W50 낮음 setup_oauth.py:29).
     운영은 서비스 계정만 쓴다. 이미 발급된 토큰의 폐기는 사용자 조치(C5)다."""
