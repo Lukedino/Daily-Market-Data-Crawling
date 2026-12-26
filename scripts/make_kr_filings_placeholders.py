@@ -11,6 +11,7 @@
 네트워크·Drive 접근 없음(로컬 파일만 쓴다).
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -22,14 +23,22 @@ from data import kr_filings  # noqa: E402
 
 def write(directory: Path, years) -> list[Path]:
     directory.mkdir(parents=True, exist_ok=True)
-    paths = {directory / kr_filings.filename(year): year for year in years}
-    existing = [path.name for path in paths if path.exists()]
+    paths = [directory / kr_filings.filename(year) for year in years]
+    existing = [path.name for path in paths if os.path.lexists(path)]      # 끊어진 링크도 있는 것으로 본다
     if existing:
         raise FileExistsError(f"already exists: {', '.join(existing)}")
-    for path, year in paths.items():
-        with path.open("xb") as stream:
-            stream.write(kr_filings.encode(kr_filings.YearFile(year)))
-    return list(paths)
+    bodies = [kr_filings.encode(kr_filings.YearFile(year)) for year in years]
+    created = []
+    try:
+        for path, body in zip(paths, bodies):
+            with path.open("xb") as stream:
+                created.append(path)
+                stream.write(body)
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    return paths
 
 
 def main(argv=None):

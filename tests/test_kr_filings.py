@@ -1,8 +1,11 @@
 """한국 정기보고서 접수 기록 — 가짜 DART 응답·가짜 Drive 만(네트워크 0). 회사와 번호는 지어낸 것이다."""
+import http.client
+import http.server
 import io
 import json
 import logging
 import shutil
+import threading
 import zipfile
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -141,6 +144,15 @@ def one_a_month(year=2020):
     return [filing(1, date(year, month, 10)) for month in range(1, 13)]
 
 
+def other_months():
+    """끝난 달이 0건이면 실패하므로, 3월만 보는 시험의 나머지 달을 채운다."""
+    return [f for f in one_a_month() if f["rcept_dt"][4:6] != "03"]
+
+
+def march(rows):
+    return {key: row for key, row in rows.items() if row["rcept_dt"].month == 3}
+
+
 # ── 보고서 이름 ───────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("name,kind,period,amended,prefix", [
@@ -170,9 +182,9 @@ def test_report_name(name, kind, period, amended, prefix):
 def test_first_backfill_fills_an_empty_slot_and_keeps_every_kind_of_company(drive):
     day = date(2020, 3, 30)
     dart = Dart([filing(1, day), filing(2, day, DELISTED), filing(3, day, PRIVATE), filing(4, day, STRANGER),
-                 filing(5, day, name="처음 보는 이름")])
+                 filing(5, day, name="처음 보는 이름"), *other_months()])
     backfill(dart, drive)
-    rows = drive.rows(2020)
+    rows = march(drive.rows(2020))
     assert {r["corp_code"]: r["listed_state"] for r in rows.values()} == {
         LISTED: "listed_code", DELISTED: "listed_code", PRIVATE: "no_code", STRANGER: "unknown"}
     gone = rows["20200330000002"]                # 폐지 회사: 구분은 기타, 응답 코드는 비고 목록 코드만 있다
@@ -182,16 +194,17 @@ def test_first_backfill_fills_an_empty_slot_and_keeps_every_kind_of_company(driv
 
 
 def test_many_pages_match_the_count_the_source_reports(drive):
-    backfill(Dart([filing(n, date(2020, 3, 30)) for n in range(1, 251)]), drive)
-    assert len(drive.rows(2020)) == 250
+    backfill(Dart([filing(n, date(2020, 3, 30)) for n in range(1, 251)] + other_months()), drive)
+    assert len(march(drive.rows(2020))) == 250
 
 
 def test_original_and_every_amendment_keep_their_own_numbers(drive):
-    day = date(2020, 3, 30)
+    day = date(2020, 3, 20)
     names = ["사업보고서 (2019.12)", "[기재정정]사업보고서 (2019.12)", "[첨부정정]사업보고서 (2019.12)",
              "[기재정정]사업보고서 (2019.12)"]
-    backfill(Dart([filing(n, day + timedelta(days=n), name=name) for n, name in enumerate(names)]), drive)
-    rows = drive.rows(2020).values()
+    backfill(Dart([filing(n, day + timedelta(days=n), name=name) for n, name in enumerate(names)]
+                  + other_months()), drive)
+    rows = march(drive.rows(2020)).values()
     assert [r["is_amendment"] for r in rows] == [False, True, True, True]
     assert {r["period_ym"] for r in rows} == {"2019-12"}
 
@@ -277,11 +290,13 @@ def test_repeated_number_across_pages_is_not_complete():
     fails("kr_filings_incomplete", _window, dart)
 
 
-@pytest.mark.parametrize("change", [{"page_no": 1}, {"total_page": 3}, {"total_count": 149}])
-def test_every_page_must_agree_on_the_header(change):
+@pytest.mark.parametrize("change,code", [
+    ({"page_no": 1}, "kr_filings_incomplete"), ({"total_count": 149}, "kr_filings_incomplete"),
+    ({"total_page": 3}, "kr_filings_response_invalid")])
+def test_every_page_must_agree_on_the_header(change, code):
     dart = Dart([filing(n, date(2020, 3, 30)) for n in range(1, 151)])
     dart.hook = lambda p, _c: {**dart.page(p), **change} if p["page_no"] == 2 else None
-    fails("kr_filings_incomplete", _window, dart)
+    fails(code, _window, dart)
 
 
 def test_one_extra_filing_whose_page_repeats_a_known_number():
@@ -307,10 +322,10 @@ def test_failed_refetch_changes_no_row_and_marks_nothing_missing(drive, second, 
 
 def test_leading_zeros_survive_the_file(drive):
     day = date(2020, 3, 30)
-    dart = Dart([filing(1, day, stock_code="000010")], corp=corp_zip(LISTING.replace("900010", "000020").encode()))
+    dart = Dart([filing(1, day, stock_code="000010"), *other_months()], corp=corp_zip(LISTING.replace("900010", "000020").encode()))
     backfill(dart, drive)
     frame = pq.read_table(drive.root / "kr_filings_2020.parquet").to_pandas()
-    assert frame.loc[0, ["corp_code", "stock_code", "stock_code_map"]].tolist() == ["00000001", "000010", "000020"]
+    assert frame.set_index("rcept_no").loc["20200330000001", ["corp_code", "stock_code", "stock_code_map"]].tolist() == ["00000001", "000010", "000020"]
     assert drive.rows(2020)["20200330000001"]["corp_code"] == "00000001"
 
 
@@ -320,8 +335,8 @@ def test_no_data_on_a_middle_page_is_not_the_end():
     fails("kr_filings_incomplete", _window, dart)
 
 
-def test_recent_window_rereads_page_one_and_catches_a_same_count_swap():
-    """전체 건수는 그대로인데 앞이 빠지고 뒤가 늘면 건수로는 모른다 — 1쪽을 다시 봐야 드러난다."""
+def test_recent_window_is_read_twice_and_catches_a_same_count_swap():
+    """전체 건수는 그대로인데 앞이 빠지고 뒤가 늘면 건수로는 모른다 — 다시 읽어야 드러난다."""
     day = date(2021, 6, 9)
     dart = Dart([filing(n, day) for n in range(1, 202)])
 
@@ -331,7 +346,26 @@ def test_recent_window_rereads_page_one_and_catches_a_same_count_swap():
     dart.hook = swap
     rows = _window(dart, day)
     assert f"{day:%Y%m%d}000202" in rows and f"{day:%Y%m%d}000101" in rows
-    assert [p["page_no"] for p in dart.lists] == [1, 2, 3, 1, 1, 2, 3, 1]
+    assert [p["page_no"] for p in dart.lists] == [1, 2, 3] * 3
+
+
+def test_mixed_pages_with_an_unchanged_first_page_are_not_complete():
+    """2쪽과 3쪽 사이에 101번이 빠지고 202번이 붙으면 건수도 1쪽도 그대로인데 201번이 사라진다."""
+    day = date(2021, 6, 9)
+    dart = Dart([filing(n, day) for n in range(1, 202)])
+
+    def swap(_params, call):
+        if call == 3:
+            dart.filings = [filing(n, day) for n in range(1, 203) if n != 101]
+    dart.hook = swap
+    rows = _window(dart, day)
+    assert f"{day:%Y%m%d}000201" in rows and f"{day:%Y%m%d}000101" not in rows
+
+
+def test_recent_window_without_budget_for_the_second_read_is_not_complete():
+    day = date(2021, 6, 9)
+    dart = Dart([filing(n, day) for n in range(1, 151)])
+    fails("kr_filings_budget_reached", kf.fetch_window, dart.client(budget=3), day, day, today=date(2021, 6, 10))
 
 
 def test_closed_window_skips_the_reread():
@@ -352,6 +386,20 @@ def test_malformed_row_rejects_the_window(bad):
     dart.hook = lambda *_: {"status": "000", "page_no": 1, "total_count": 1, "total_page": 1,
                             "list": [filing(1, date(2020, 3, 30), **bad)]}
     fails("kr_filings_response_invalid", _window, dart)
+
+
+def test_contradictory_answers_are_refused():
+    day = date(2020, 3, 30)
+    one = {"status": "000", "page_no": 1, "total_count": 1, "total_page": 1, "list": [filing(1, day)]}
+    for answer, code in [
+            ({**one, "status": "013"}, "kr_filings_response_invalid"),
+            ({"status": "013", "total_count": 1}, "kr_filings_response_invalid"),
+            ({**one, "total_page": 0}, "kr_filings_response_invalid"),
+            ({**one, "list": [filing(1, day), filing(1, day, DELISTED)]}, "kr_filings_incomplete"),
+            ({**one, "total_count": 2}, "kr_filings_incomplete"),
+            ({**one, "total_count": 2, "list": [filing(1, day), filing(1, day, DELISTED)]}, "kr_filings_incomplete"),
+            ({**one, "status": []}, "kr_filings_source_failed"), ({**one, "status": 0}, "kr_filings_source_failed")]:
+        fails(code, _window, Dart(hook=lambda *_: answer))
 
 
 @pytest.mark.parametrize("change", [{"list": None}, {"total_count": True}, {"total_page": "x"},
@@ -440,29 +488,16 @@ def test_one_bad_window_does_not_block_the_others(drive):
     assert backfill(dart, drive)["windows"] == 1 and len(drive.rows(2020)) == 12
 
 
-def test_month_that_is_really_empty_is_asked_twice_and_then_done(drive):
-    """정상 0건인 달을 영영 미완료로 두면 최근분이 시작하지 못한다."""
+def test_closed_month_with_nothing_is_a_failure_and_not_done(drive):
     dart = Dart([f for f in one_a_month() if f["rcept_dt"][4:6] != "07"])
-    backfill(dart, drive)
-    assert sum(p["bgn_de"] == "20200701" for p in dart.lists) == 2 and len(drive.months(2020)) == 12
+    fails("kr_filings_month_empty", backfill, dart, drive)
+    assert "2020-07" not in drive.months(2020) and len(drive.months(2020)) == 11
+    fails("kr_filings_month_empty", backfill, Dart(), Drive(drive.root.parent / "blank", (2020,)))
 
 
-def test_month_that_only_looked_empty_once_is_read_again(drive):
-    dart, seen = Dart(one_a_month()), []
-
-    def blank_once(params, _call):
-        if params["bgn_de"] == "20200701" and not seen:
-            seen.append(1)
-            return {"status": "013"}
-    dart.hook = blank_once
-    backfill(dart, drive)
-    assert len(drive.rows(2020)) == 12
-
-
-def test_year_with_nothing_at_all_is_not_recorded_as_done(drive):
-    uploads = drive.uploads
-    backfill(Dart(), drive)
-    assert drive.months(2020) == {} and drive.uploads == uploads
+def test_month_in_progress_may_still_be_empty(drive):
+    backfill(Dart([filing(1, date(2021, month, 10)) for month in range(1, 6)]), drive, 2021)
+    assert _through(drive) == date(2021, 6, 9)
 
 
 @pytest.mark.parametrize("day", [1, 2])
@@ -493,8 +528,8 @@ def ready(dart, drive, *, skip=None):
     backfill(Dart(one_a_month(2020)), drive, 2020)
     if skip is None:
         return backfill(dart, drive, 2021)
-    dart.hook = lambda p, _c: {**dart.page(p), "list": [{}]} if p["bgn_de"] == skip else None
-    fails("kr_filings_response_invalid", backfill, dart, drive, 2021)
+    dart.hook = lambda p, _c: {**dart.page(p), "list": []} if p["bgn_de"] == skip else None
+    fails("kr_filings_incomplete", backfill, dart, drive, 2021)
     dart.hook = None
 
 
@@ -603,6 +638,33 @@ def test_new_year_crosses_into_the_empty_next_file(drive):
     assert [r["rcept_dt"].isoformat() for r in drive.rows(2021).values()] == ["2021-01-01", "2021-01-02", "2021-01-03"]
 
 
+def test_one_number_in_two_years_stops(drive):
+    """12-31 과 1-1 응답에 같은 접수번호가 있으면 두 연도 파일에 나눠 담지 않는다."""
+    dart = Dart(daily_filings(date(2020, 1, 1), date(2021, 1, 2)))
+    backfill(dart, drive, 2020, now=datetime(2020, 12, 31, 3, tzinfo=timezone.utc))
+    dart.filings[-2] = {**dart.filings[-2], "rcept_no": "20201231000001"}
+    now = datetime(2021, 1, 3, 3, tzinfo=timezone.utc)
+    fails("kr_filings_conflict", recent, dart, drive, now=now)
+    assert drive.rows(2021) == {}
+    row = {**drive.rows(2020)["20201231000001"], "rcept_dt": date(2021, 1, 1)}
+    (drive.root / "kr_filings_2021.parquet").write_bytes(kf.encode(kf.YearFile(2021, {row["rcept_no"]: row})))
+    dart.lists.clear()
+    fails("kr_filings_conflict", recent, dart, drive, now=now)       # 이미 겹친 기준본도 받기 전에 멈춘다
+    assert dart.lists == []
+
+
+@pytest.mark.parametrize("entry", [
+    {"through": "2021-06-10", "checked_at": ""}, {"through": "2021-06-30", "checked_at": ""},
+    {"through": "2021-06-09", "checked_at": None}, {"through": "2021-06-09", "checked_at": "2021-06-10T00:00:00"},
+    {"through": "2021-06-09", "checked_at": "x"}])
+def test_impossible_completion_record_is_not_a_baseline(drive, entry):
+    schema = kf.SCHEMA.with_metadata({kf._META_KEY: json.dumps({"2021-06": entry}).encode()})
+    pq.write_table(schema.empty_table(), drive.root / "kr_filings_2021.parquet")
+    dart = Dart()
+    fails("kr_filings_baseline_invalid", backfill, dart, drive, 2021)
+    assert dart.waits == []
+
+
 # ── Drive ─────────────────────────────────────────────────────────────────────
 
 def test_absent_slot_stops_before_any_call_and_names_the_file(tmp_path, caplog):
@@ -615,7 +677,7 @@ def test_absent_slot_stops_before_any_call_and_names_the_file(tmp_path, caplog):
 
 
 def test_another_writer_in_between_is_not_overwritten(drive):
-    other = Dart([filing(7, date(2020, 5, 5))])
+    other = Dart([filing(7, date(2020, month, 5)) for month in range(1, 13)])
 
     def intrude(count):
         if count == 2:                      # 1=기준본, 2=교체 직전 대조
@@ -623,7 +685,7 @@ def test_another_writer_in_between_is_not_overwritten(drive):
             backfill(other, drive)
     drive.before_download = intrude
     fails("kr_filings_file_changed", backfill, Dart(one_a_month()), drive)
-    assert list(drive.rows(2020)) == ["20200505000007"]
+    assert len(drive.rows(2020)) == 12 and "20200505000007" in drive.rows(2020)
 
 
 def test_unconfirmed_and_altered_uploads_fail(drive, monkeypatch):
@@ -634,12 +696,22 @@ def test_unconfirmed_and_altered_uploads_fail(drive, monkeypatch):
     fails("kr_filings_publish_unverified", backfill, dart, drive)
 
 
+def test_check_after_saving_never_reads_our_own_copy(drive, monkeypatch):
+    """업로드가 됐다고만 하고, 확인용 받기가 조용히 아무것도 안 하면 방금 만든 파일을 보고 통과할 수 있다."""
+    real, state = drive.download, {"silent": False}
+
+    def upload(*_):
+        state["silent"] = True
+        return "synthetic-id"
+    monkeypatch.setattr(drive, "upload", upload)
+    monkeypatch.setattr(drive, "download", lambda *a: False if state["silent"] else real(*a))
+    fails("kr_filings_drive_failed", backfill, Dart(one_a_month()), drive)
+
+
 def test_damaged_baseline_blocks_before_any_call(drive):
-    rows = {"20200330000001": {}}
-    dart = Dart([filing(1, date(2020, 3, 30))])
+    dart = Dart(one_a_month())
     backfill(dart, drive)
     good = kf.decode((drive.root / "kr_filings_2020.parquet").read_bytes(), 2020)
-    assert good.rows.keys() == rows.keys()
     dart.waits.clear()
     for body in (b"PAR1", b"", kf.encode(kf.YearFile(2020, {k: {**v, "rcept_dt": date(2019, 1, 1)}
                                                            for k, v in good.rows.items()}))):
@@ -663,32 +735,101 @@ def test_read_only_never_writes_and_compares_a_company_sample(drive):
     names = ["사업보고서 (2019.12)", "[기재정정]사업보고서 (2019.12)", "[첨부정정]사업보고서 (2019.12)"]
     dart = Dart([filing(n, day, name=name) for n, name in enumerate(names)]
                 + [filing(10 + n, day, DELISTED, name=name) for n, name in enumerate(names[1:])]
-                + [filing(20, day, PRIVATE)])
+                + [filing(20, day, PRIVATE)] + other_months())
     result = backfill(dart, drive, plan=True, sample=5)
     assert drive.uploads == 0 and result["saved"] == []
     assert result["sample"] == {"sample_companies": 2, "sample_matched": 2, "sample_window_only": 0,
                                 "sample_company_only": 0, "sample_amended": 2, "sample_with_original": 1}
 
 
-def test_sample_reports_numbers_the_window_query_did_not_return(drive):
-    day = date(2020, 3, 30)
-    dart = Dart([filing(n, day, name="[기재정정]사업보고서 (2019.12)") for n in (2, 3)])
+def test_sample_mismatch_that_persists_is_logged_and_fails(drive, caplog):
+    dart = Dart(one_a_month() + [filing(n, date(2020, 3, 30), DELISTED, name="[기재정정]사업보고서 (2019.12)")
+                                 for n in (2, 3)])
+    original = filing(1, date(2020, 3, 30), DELISTED)
 
-    def original_only_by_company(params, _call):
+    def only_by_company(params, _call):
         if params.get("corp_code"):
-            dart.filings.append(filing(1, day))
-    dart.hook = original_only_by_company
-    sample = backfill(dart, drive, plan=True, sample=1)["sample"]
-    assert (sample["sample_matched"], sample["sample_company_only"], sample["sample_with_original"]) == (0, 1, 0)
+            found = [original, *dart.filings[-2:]]
+            return {"status": "000", "page_no": 1, "total_count": 3, "total_page": 1, "list": found}
+    dart.hook = only_by_company
+    with caplog.at_level(logging.INFO):
+        fails("kr_filings_sample_mismatch", backfill, dart, drive, plan=True, sample=1)
+    metrics = next(r.public_metrics for r in caplog.records if r.getMessage() == "kr_filings_sample_compared")
+    assert (metrics["sample_matched"], metrics["sample_company_only"], metrics["sample_with_original"]) == (0, 1, 0)
+    assert sum("corp_code" in p for p in dart.lists) == 2
+
+
+def test_sample_mismatch_that_clears_on_the_second_look_passes(drive):
+    dart = Dart(one_a_month() + [filing(n, date(2020, 3, 30), DELISTED, name="[기재정정]사업보고서 (2019.12)")
+                                 for n in (2, 3)])
+    dart.hook = lambda p, _c: ({"status": "013"} if p.get("corp_code") and not any(
+        "corp_code" in earlier for earlier in dart.lists[:-1]) else None)
+    assert backfill(dart, drive, plan=True, sample=1)["sample"]["sample_matched"] == 1
 
 
 # ── 공개 로그 ─────────────────────────────────────────────────────────────────
 
-def test_public_log_has_no_key_address_company_or_exception_text(tmp_path, monkeypatch):
-    """실제 CLI 경로로 돌려 로그 파일 원문을 본다. 원천과 Drive 의 예외에는 키·주소·식별자를 심는다."""
-    secrets = [KEY, "opendart", "https://", "crtfc_key", "SECRET-DRIVE-ID", "가상", "900010", "00000001"]
+@pytest.fixture
+def restored_logging():
     root, factory = logging.getLogger(), logging.getLogRecordFactory()
     handlers, level = root.handlers[:], root.level
+    yield
+    for handler in root.handlers:
+        handler.close()
+    root.handlers[:], root.level = handlers, level
+    logging.setLogRecordFactory(factory)
+
+
+def test_http_library_debug_output_never_reaches_screen_or_log(tmp_path, monkeypatch, capfd, restored_logging):
+    """진짜 requests 를 로컬 서버에 대고 상세 로그까지 켠다. 요청 줄에는 키가 들어 있다."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            body = corp_zip() if "corpCode" in self.path else json.dumps({"status": "010", "message": KEY}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log = tmp_path / "collection.log"
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(kf, "_BASE", f"http://127.0.0.1:{server.server_port}/SECRET-PATH/")
+    monkeypatch.setattr(kf, "_now", lambda: NOW)
+    monkeypatch.setattr(kf.config, "DART_API_KEY", KEY)
+    monkeypatch.setattr(kf.config, "LOCAL_DATA_DIR", str(tmp_path / "local"))
+    monkeypatch.setattr(kf, "RETRY_WAITS", (0, 0))
+    monkeypatch.setattr(http.client.HTTPConnection, "debuglevel", 1)
+    monkeypatch.setattr("sys.argv", ["main.py", "--mode", "kr-filings-backfill", "--year", "2020"])
+    noisy = logging.getLogger("urllib3")
+    noisy.addHandler(logging.StreamHandler())          # 라이브러리가 따로 단 처리기
+    noisy.setLevel(logging.DEBUG)
+    try:
+        execution_safety.configure_logging(log)
+        assert execution_safety.cli_entry(entry.main) == 1
+    finally:
+        noisy.setLevel(logging.NOTSET)
+        noisy.handlers.clear()
+        server.shutdown()
+        server.server_close()
+    # 횟수는 보지 않는다(PC 의 웹 감시 프로그램이 로컬 요청을 되풀이하기도 한다).
+    assert {path.split("?")[0].rsplit("/")[-1] for path in seen} == {"corpCode.xml", "list.json"}
+    assert all(KEY in path for path in seen)
+    screen = capfd.readouterr()
+    text = log.read_text(encoding="utf-8")
+    assert "external:" in text and "code=kr_filings_key_rejected" in text      # 상세 로그가 실제로 지나갔다
+    for output in (text, screen.out, screen.err):
+        assert not [s for s in (KEY, "crtfc_key", "SECRET-PATH", "127.0.0.1", "corpCode") if s in output]
+
+
+def test_public_log_has_no_key_address_company_or_exception_text(tmp_path, monkeypatch, restored_logging):
+    """실제 CLI 경로로 돌려 로그 파일 원문을 본다. 원천과 Drive 의 예외에는 키·주소·식별자를 심는다."""
+    secrets = [KEY, "opendart", "https://", "crtfc_key", "SECRET-DRIVE-ID", "가상", "900010", "00000001"]
     log = tmp_path / "collection.log"
     drive = Drive(tmp_path / "drive", (2020,))
     dart = Dart(one_a_month(), hook=lambda _p, call: ConnectionError(f"https://opendart?crtfc_key={KEY}") if call > 3 else None)
@@ -700,19 +841,13 @@ def test_public_log_has_no_key_address_company_or_exception_text(tmp_path, monke
         key, budget=budget, get=dart, sleep=dart.waits.append))
     monkeypatch.setattr(drive_uploader, "DriveUploader", lambda **_: drive)
     monkeypatch.setattr("sys.argv", ["main.py", "--mode", "kr-filings-backfill", "--year", "2020", "--upload-drive"])
-    try:
-        execution_safety.configure_logging(log)
-        assert execution_safety.cli_entry(entry.main) == 1
+    execution_safety.configure_logging(log)
+    assert execution_safety.cli_entry(entry.main) == 1
 
-        def refuse(*_):
-            raise RuntimeError("SECRET-DRIVE-ID https://drive")
-        drive.download = refuse
-        assert execution_safety.cli_entry(entry.main) == 1
-    finally:
-        for handler in root.handlers:
-            handler.close()
-        root.handlers[:], root.level = handlers, level
-        logging.setLogRecordFactory(factory)
+    def refuse(*_):
+        raise RuntimeError("SECRET-DRIVE-ID https://drive")
+    drive.download = refuse
+    assert execution_safety.cli_entry(entry.main) == 1
     uploaded = (drive.root / "kr_filings_2020.parquet").read_bytes()
     assert drive.uploads == 1 and not [s for s in (KEY, "crtfc_key", "https://") if s.encode() in uploaded]
     text = log.read_text(encoding="utf-8")
@@ -741,7 +876,8 @@ def test_recent_rejects_a_sample_request(tmp_path, monkeypatch):
 
 def test_every_event_and_metric_is_allowed(drive, caplog):
     """허용목록에 없는 이름은 조용히 지워진다 — 쓰는 것이 모두 남는지 본다."""
-    dart = Dart([filing(n, date(2020, 3, 30), name="[기재정정]사업보고서 (2019.12)") for n in (1, 2)])
+    dart = Dart([filing(n, date(2020, 3, 30), name="[기재정정]사업보고서 (2019.12)") for n in (1, 2)]
+                + other_months())
     with caplog.at_level(logging.INFO):
         backfill(dart, drive, plan=True, sample=1)
         backfill(dart, drive)
@@ -770,6 +906,26 @@ def test_placeholder_tool_never_overwrites(tmp_path):
     with pytest.raises(FileExistsError):
         maker.write(tmp_path, [2020, 2021])
     assert path.read_bytes() == b"collected" and [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_placeholder_tool_leaves_nothing_behind_when_it_fails(tmp_path, monkeypatch):
+    real = kf.encode
+    monkeypatch.setattr(kf, "encode", lambda state: real(state) if state.year < 2022 else 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        maker.write(tmp_path, [2021, 2022])
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(kf, "encode", lambda state: real(state) if state.year < 2022 else "not bytes")
+    with pytest.raises(TypeError):
+        maker.write(tmp_path, [2021, 2022])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_placeholder_tool_sees_a_broken_link(tmp_path, monkeypatch):
+    link = tmp_path / kf.filename(2022)
+    monkeypatch.setattr("os.path.lexists", lambda path: Path(path) == link)      # 링크 권한이 없는 PC 에서도 본다
+    with pytest.raises(FileExistsError):
+        maker.write(tmp_path, [2021, 2022])
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_existing_readers_never_see_the_new_folder(tmp_path, monkeypatch):

@@ -51,10 +51,10 @@ MAX_BUDGET = 15_000             # 같은 키를 월간 재무 수집이 함께 �
 BLACKOUT_DAYS = (1, 2)          # 매달 1~2일(KST)은 월간 재무 수집에 한도를 비워 둔다
 OVERLAP_DAYS = 7                # 최근분: 마지막 완료 지점 앞으로 다시 받는 날 수
 MAX_RECENT_SPAN_DAYS = 85       # 이보다 오래 멈췄으면 연도 지정 실행으로 메운다
-VOLATILE_DAYS = 7               # 끝이 이만큼 가까운 구간은 1쪽을 다시 받아 목록이 그대로인지 본다
+VOLATILE_DAYS = 7               # 끝이 이만큼 가까운 여러 쪽 구간은 전체를 한 번 더 읽어 견준다
 PAGE_SIZE = 100
 REQUEST_ATTEMPTS = 3
-WINDOW_ATTEMPTS = 3
+WINDOW_ATTEMPTS = 4             # 바뀔 수 있는 구간은 두 번 같아야 하므로 한 번 어긋나도 끝낼 수 있게
 RETRY_WAITS = (5, 20)
 CALL_INTERVAL = 0.15
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -198,11 +198,13 @@ class DartClient:
                 payload = json.loads(body)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
                 continue
-            if payload.get("status") == "013":
+            if payload["status"] == "013":
+                if payload.get("list") or payload.get("total_count") not in (None, 0, "0"):
+                    raise WindowError("kr_filings_response_invalid")
                 return None
-            if self._check_status(payload.get("status")):
+            if self._check_status(payload["status"]):
                 return payload
         raise KrFilingsError("kr_filings_source_failed")
 
@@ -305,56 +307,43 @@ def _parse_item(item, start: date, end: date) -> dict:
     return row
 
 
-def _read_window(client, start, end, corp_code, recheck) -> Optional[dict]:
-    """구간을 처음부터 끝까지 한 번 읽는다. 읽는 사이 목록이 바뀐 흔적이 있으면 None."""
-    def page(number):
+def _read_window(client, start, end, corp_code) -> Optional[dict]:
+    """구간을 처음부터 끝까지 한 번 읽는다. 쪽끼리 맞지 않거나 번호가 겹치면 None."""
+    rows, first, number = {}, None, 1
+    while first is None or number <= first[1]:
         payload = client.list_page(start, end, number, corp_code)
-        if payload is None:
-            return None
+        if payload is None:          # 첫 쪽의 "자료 없음" 만 0건이다. 중간 쪽이면 목록이 바뀐 것이다
+            return {} if number == 1 else None
         items = payload.get("list")
-        if not isinstance(items, list) or len(items) > PAGE_SIZE:
+        head = total, pages = _count(payload.get("total_count")), _count(payload.get("total_page"))
+        if not isinstance(items, list) or total > MAX_WINDOW_ROWS or pages != -(-total // PAGE_SIZE):
             raise WindowError("kr_filings_response_invalid")
-        head = (_count(payload.get("total_count")), _count(payload.get("total_page")))
-        if head[0] > MAX_WINDOW_ROWS or head[1] > MAX_WINDOW_ROWS // PAGE_SIZE:
-            raise WindowError("kr_filings_response_invalid")
-        return _count(payload.get("page_no")), head, [_parse_item(item, start, end) for item in items]
-
-    first = page(1)
-    if first is None:
-        return {}
-    number, head, items = first
-    if number != 1:
-        return None
-    rows = {item["rcept_no"]: item for item in items}
-    for expected in range(2, head[1] + 1):
-        following = page(expected)
-        # 중간 쪽의 "자료 없음" 은 0건이 아니라 목록이 바뀐 것이다.
-        if following is None or following[:2] != (expected, head):
+        first = first or head
+        if (_count(payload.get("page_no")) != number or head != first
+                or len(items) != min(PAGE_SIZE, total - (number - 1) * PAGE_SIZE)):
             return None
-        rows.update((item["rcept_no"], item) for item in following[2])
-    if not head[0] or len(rows) != head[0]:
-        return None
-    if recheck and head[1] > 1:      # 한 쪽짜리는 한 응답이라 넘기는 사이가 없다
-        again = page(1)
-        if again is None or again[1] != head or [r["rcept_no"] for r in again[2]] != [r["rcept_no"] for r in items]:
-            return None
-    return rows
+        rows.update((row["rcept_no"], row) for row in (_parse_item(item, start, end) for item in items))
+        number += 1
+    return rows if rows and len(rows) == first[0] else None
 
 
 def fetch_window(client, start: date, end: date, *, today: date, corp_code: Optional[str] = None) -> dict:
     """[start, end] 의 접수 기록 {접수번호: 행}. 원천이 알려 준 건수와 다르면 처음부터 다시 받는다.
 
-    0건은 한 번 더 물어 다시 0건일 때만 받아들인다(원천이 잠깐 비었을 수 있다).
+    아직 바뀔 수 있는 구간이 여러 쪽이면, 잇달아 두 번 읽은 접수번호 집합이 같아야 받아들인다. 쪽을 넘기는
+    사이 한 건이 빠지고 한 건이 붙으면 건수는 그대로인 채 엉뚱한 번호가 사라지기 때문이다.
     """
-    recheck = end >= today - timedelta(days=VOLATILE_DAYS)
-    empty_before = False
+    recheck, previous = end >= today - timedelta(days=VOLATILE_DAYS), None
     for attempt in range(WINDOW_ATTEMPTS):
         if attempt:
             client._sleep(RETRY_WAITS[0])
-        rows = _read_window(client, start, end, corp_code, recheck)
-        if rows or (rows is not None and empty_before):
+        rows = _read_window(client, start, end, corp_code)
+        if rows is None:
+            previous = None
+        elif not recheck or rows.keys() == previous or (previous is None and len(rows) <= PAGE_SIZE):
             return rows
-        empty_before = rows is not None
+        else:
+            previous = rows.keys()
     raise WindowError("kr_filings_incomplete")
 
 
@@ -417,7 +406,10 @@ def decode(body: bytes, year: int) -> YearFile:
             through = date.fromisoformat(entry["through"])
             if not _MONTH.fullmatch(name) or f"{through:%Y-%m}" != name or through.year != year:
                 raise ValueError()
-            months[name] = {"through": through, "checked_at": str(entry["checked_at"])}
+            checked = entry["checked_at"]
+            if checked != "" and datetime.fromisoformat(checked).tzinfo is None:
+                raise ValueError()
+            months[name] = {"through": through, "checked_at": checked}
         return YearFile(year, rows, months, _digest(body))
     except Exception:
         raise KrFilingsError("kr_filings_baseline_invalid") from None
@@ -426,18 +418,23 @@ def decode(body: bytes, year: int) -> YearFile:
 class Store:
     """연도 파일을 읽고, 읽은 뒤 바뀌지 않았을 때만 바꾼다. uploader 가 있으면 Drive 가 정본이다."""
 
-    def __init__(self, directory: Path, uploader=None):
-        self._directory, self._uploader = Path(directory), uploader
+    def __init__(self, directory: Path, today: date, uploader=None):
+        self._directory, self._today, self._uploader = Path(directory), today, uploader
         self._remote = config.DRIVE_PATHS["kr_filings"]
 
     def _read(self, year: int) -> Optional[bytes]:
-        path = self._directory / filename(year)
         if self._uploader is None:
+            path = self._directory / filename(year)
             return path.read_bytes() if path.is_file() else None
+        # 업로드할 파일과 다른, 비어 있는 자리에 받는다. 같은 자리면 우리가 만든 파일을 보고 통과할 수 있다.
+        path = self._directory / "download" / filename(year)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
         code = "kr_filings_drive_failed"
         try:
             self._uploader.download(self._remote, filename(year), str(path))
-            return path.read_bytes()
+            if path.is_file():
+                return path.read_bytes()
         except FileNotFoundError:
             code = "kr_filings_slot_absent"
         except Exception:
@@ -450,7 +447,10 @@ class Store:
 
     def load(self, year: int) -> YearFile:
         body = self._read(year)
-        return YearFile(year) if body is None else decode(body, year)
+        state = YearFile(year) if body is None else decode(body, year)
+        if (state.through() or date.min) >= self._today:      # 끝나지 않은 날이 완료로 적힌 파일은 믿지 않는다
+            raise KrFilingsError("kr_filings_baseline_invalid")
+        return state
 
     def save(self, state: YearFile) -> None:
         """검사한 임시 파일 → 읽을 때와 같은지 확인 → 교체 → 다시 읽어 해시 확인.
@@ -459,7 +459,8 @@ class Store:
         워크플로 전용 줄 하나로 묶어 막는다.
         """
         body = encode(state)
-        if decode(body, state.year).rows != state.rows:
+        again = decode(body, state.year)
+        if (again.rows, again.months) != (state.rows, state.months):
             raise KrFilingsError("kr_filings_stage_invalid")
         if _digest(self._read(state.year)) != state.digest:
             raise KrFilingsError("kr_filings_file_changed")
@@ -549,14 +550,14 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def _open_store(upload: bool, uploader, workspace: str) -> Store:
+def _open_store(upload: bool, uploader, workspace: str, today: date) -> Store:
     if not upload:
-        return Store(Path(config.LOCAL_DATA_DIR) / "kr_dart")
+        return Store(Path(config.LOCAL_DATA_DIR) / "kr_dart", today)
     if uploader is None:
         from data.drive_uploader import DriveUploader
         uploader = DriveUploader(root_folder_id=config.GDRIVE_OHLC_FOLDER_ID or None)
     # Drive 가 정본이다. 로컬에서 따로 모으던 파일을 덮지 않게 임시 폴더에서 일한다.
-    return Store(Path(workspace), uploader)
+    return Store(Path(workspace), today, uploader)
 
 
 def _needs_write(before: YearFile, after: YearFile) -> bool:
@@ -591,7 +592,12 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
     for start, end in windows:
         try:
             fetched = fetch_window(client, start, end, today=today)
+            others = [state.rows for year, state in states.items() if year != start.year]
+            if any(key in rows for rows in others for key in fetched):
+                raise KrFilingsError("kr_filings_conflict")
             merge_window(states[start.year], start, end, fetched, corps, now)
+            if not fetched and not recent and month_end(start) < today:
+                raise WindowError("kr_filings_month_empty")     # 끝난 달이 통째로 0건이면 원천 이상으로 본다
         except KrFilingsError as error:
             failure = failure or error
             logger.error("kr_filings_window_failed", extra={"failure_code": error.code, "public_metrics": {
@@ -600,20 +606,17 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
             if recent or not isinstance(error, WindowError):
                 break
             continue
-        done.append((start, end, len(fetched)))
+        done.append((start, end))
         collected.update(fetched)
         logger.info("kr_filings_window_matched", extra={"public_metrics": {
             "filings_from": start.isoformat(), "filings_to": end.isoformat(), "filings_rows": len(fetched)}})
 
-    # 정상 0건인 구간도 끝난 것으로 적는다. 안 그러면 그 달이 영영 남아 최근분이 시작하지 못한다. 다만 모은
-    # 자료가 하나도 없는데 전부 0건이면 원천을 믿을 근거가 없으므로 적지 않는다.
-    if any(state.rows for state in states.values()):
-        for start, end, _ in done:
-            mark_through(states[start.year], start, end, today)
+    for start, end in done:
+        mark_through(states[start.year], start, end, today)
 
     saved, reports = [], {}
     for year, state in sorted(states.items()):
-        touched = {f"{start:%Y-%m}" for start, _, _ in done if start.year == year}
+        touched = {f"{start:%Y-%m}" for start, _ in done if start.year == year}
         if not touched:
             continue
         write = _needs_write(before[year], state)
@@ -629,7 +632,10 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
 
     result = {"saved": saved, "reports": reports, "windows": len(windows), "windows_done": len(done)}
     if sample and failure is None:
-        result["sample"] = verify_sample(client, collected, windows[0][0], windows[-1][1], sample, today=today)
+        try:
+            result["sample"] = verify_sample(client, collected, windows[0][0], windows[-1][1], sample, today=today)
+        except KrFilingsError as error:
+            failure = error
     result["calls"] = client.calls
     logger.info("kr_filings_finished", extra={"public_metrics": {
         "filings_calls": client.calls, "filings_windows": len(windows),
@@ -640,7 +646,10 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
 
 
 def verify_sample(client, collected: dict, start: date, end: date, size: int, *, today: date) -> dict:
-    """정정이 여러 번 있는 회사 몇 곳을 회사 지정 조회로 다시 받아 접수번호 집합을 견준다. 건수만 남긴다."""
+    """정정이 여러 번 있는 회사 몇 곳을 회사 지정 조회로 다시 받아 접수번호 집합을 견준다. 건수만 남긴다.
+
+    한 번 더 받아도 다르면 실패다. 정정 전 접수번호가 없는 것은 앞 해에 접수됐을 수 있어 실패로 보지 않는다.
+    """
     amended, by_corp, groups = Counter(), {}, {}
     for number, item in collected.items():
         name = parse_report_name(item["report_nm"])
@@ -654,7 +663,10 @@ def verify_sample(client, collected: dict, start: date, end: date, size: int, *,
     metrics = Counter({name: 0 for name in (
         "sample_matched", "sample_window_only", "sample_company_only", "sample_amended", "sample_with_original")})
     for corp in chosen:
-        direct = set(fetch_window(client, start, end, today=today, corp_code=corp))
+        for _ in range(2):
+            direct = set(fetch_window(client, start, end, today=today, corp_code=corp))
+            if direct == by_corp[corp]:
+                break
         metrics["sample_matched"] += direct == by_corp[corp]
         metrics["sample_window_only"] += len(by_corp[corp] - direct)
         metrics["sample_company_only"] += len(direct - by_corp[corp])
@@ -664,6 +676,8 @@ def verify_sample(client, collected: dict, start: date, end: date, size: int, *,
             metrics["sample_with_original"] += not all(flags)  # 그중 정정 전 접수번호도 받은 것
     result = {"sample_companies": len(chosen), **metrics}
     logger.info("kr_filings_sample_compared", extra={"public_metrics": result})
+    if metrics["sample_matched"] != len(chosen):
+        raise KrFilingsError("kr_filings_sample_mismatch")
     return result
 
 
@@ -695,7 +709,7 @@ def run_backfill(year: int, *, upload: bool, plan: bool = False, sample: int = 0
     if today.day in BLACKOUT_DAYS:
         raise KrFilingsError("kr_filings_blackout_day")
     with tempfile.TemporaryDirectory(prefix="kr-filings-") as workspace:
-        store = _open_store(upload, uploader, workspace)
+        store = _open_store(upload, uploader, workspace, today)
         state = store.load(year)
         windows = _split(date(year, 1, 1), min(date(year, 12, 31), today), daily=False)
         pending = [window for window in windows
@@ -719,7 +733,7 @@ def run_recent(*, upload: bool, overlap: int = OVERLAP_DAYS, plan: bool = False,
     if isinstance(overlap, bool) or not isinstance(overlap, int) or not 1 <= overlap <= 60:
         raise KrFilingsError("kr_filings_arguments_invalid")
     with tempfile.TemporaryDirectory(prefix="kr-filings-") as workspace:
-        store = _open_store(upload, uploader, workspace)
+        store = _open_store(upload, uploader, workspace, today)
         states, absent = {today.year - 1: store.load(today.year - 1)}, None
         try:
             states[today.year] = store.load(today.year)
@@ -730,6 +744,8 @@ def run_recent(*, upload: bool, overlap: int = OVERLAP_DAYS, plan: bool = False,
         through = max(filter(None, (state.through() for state in states.values())), default=None)
         if through is None:
             raise KrFilingsError("kr_filings_backfill_required")
+        if absent is None and states[today.year].rows.keys() & states[today.year - 1].rows.keys():
+            raise KrFilingsError("kr_filings_conflict")
         _require_finished_months(states, through)
         start = max(through - timedelta(days=overlap - 1), date(FIRST_YEAR, 1, 1))
         if (today - start).days > MAX_RECENT_SPAN_DAYS:
