@@ -46,8 +46,8 @@ JOBS: dict[str, dict[str, str]] = {
     "financials-update": {
         "title": "재무 수집 실패",
         "target": "",
-        "impact": "이번 달 재무·ratios 스냅샷 미수집 · 다음 자동 실행은 다음 달 1일",
-        "action": "원인 확인 후 Financials Update 수동 재실행",
+        "impact": "이번 달 재무·ratios 스냅샷 일부 또는 전부 미수집 · 다음 자동 실행은 다음 달 1일",
+        "action": "로그에서 실패한 시장을 확인해 그 시장만 Financials Update 수동 재실행",
     },
     "sector-meta": {
         "title": "섹터 태그 수집 실패",

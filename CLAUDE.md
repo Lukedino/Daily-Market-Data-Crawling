@@ -29,10 +29,13 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
     │       └─ kr_financials_2027.parquet  (빈 플레이스홀더, 수동 업로드)
     ├─ us/          ← US 주식/ETF OHLC (연도별 parquet)
     │   ├─ us_YYYY.parquet
-    │   └─ us_sector_meta.parquet   ← 종목 메타 (Sector/Industry/Market, 주 1회 갱신)
+    │   ├─ us_sector_meta.parquet   ← 종목 메타 (Sector/Industry/Market, 주 1회 갱신)
+    │   ├─ financials/us_financials_YYYY.parquet  (월 1회, 2027~2030 빈 슬롯은 financials_placeholders/ — 수동 업로드)
+    │   └─ ratios/us_ratios_YYYY.parquet          (위와 같음)
     ├─ crypto/      ← 크립토 OHLC (연도별 parquet)
     │   ├─ crypto_YYYY.parquet
-    │   └─ crypto_sector_meta.parquet  ← 종목 메타 (Market="Crypto", 주 1회 갱신)
+    │   ├─ crypto_sector_meta.parquet  ← 종목 메타 (Market="Crypto", 주 1회 갱신)
+    │   └─ ratios/crypto_ratios_YYYY.parquet      (위와 같음)
     ├─ kr_index/    ← KR 지수 KOSPI(^KS11)·KOSDAQ(^KQ11) 일봉 (OHLC 스키마, 연도별 parquet, 2026-12-06)
     │   └─ kr_index_YYYY.parquet   (2024~2030 빈 슬롯은 kr_index_placeholders/ — 수동 업로드)
     └─ _meta/       ← DB 상태 메타 (db_status.json)
@@ -81,6 +84,8 @@ Drive 를 쓰는 8개 워크플로는 Drive 연도 파일과 `_meta`를 공유�
 로컬 CLI·유지보수 스크립트·다른 저장소의 Drive 쓰기는 별도로 실행 시간을 조율해야 한다.
 사양: [GitHub workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
+> **월간 재무의 시장별 격리(2026-12-26)**: `market=all` 은 us·crypto·kr 을 각각 시도하고, 하나라도 실패하면 끝난 뒤 첫 실패로 잡을 실패시킨다. 실패한 시장마다 로그에 `market_failed failed_market=` 한 줄이 남는다(등록된 코드면 `code=` 도). 재실행은 실패한 시장만 고른다. KR 은 1월 1일처럼 새해 거래일이 아직 없으면 전년도 마지막 세션을 최신으로 본다(새해 첫 거래일 당일은 23시 kr-daily 저장 뒤에야 통과한다).
+>
 > **실패 알림**: 예약 실행 4개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`)는 실패 시
 > 텔레그램으로 알린다. **성공하면 아무 메시지도 오지 않는다 — 조용한 게 정상이다.**
 > 수동 전용(`*-backfill`, `ohlc-new-ticker-backfill`)은 사람이 보고 있으므로 알림이 없다.
