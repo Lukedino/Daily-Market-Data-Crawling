@@ -167,7 +167,7 @@ def kr_stubs(monkeypatch, tmp_path):
     prior.to_parquet(parquet, index=False)
     monkeypatch.setattr(kr_db, "local_path", lambda year: parquet)
     monkeypatch.setattr(kr_db, "get_last_date", lambda year=None: date(2026, 9, 23))
-    monkeypatch.setattr(kr_db, "load_year", lambda year, **kwargs: prior)
+    monkeypatch.setattr(kr_db, "load_year", lambda year, **kwargs: prior if year == 2026 else prior.iloc[:0])
     monkeypatch.setattr(kr_db, "ensure_year_baselines", lambda years, **kwargs: {y: "ok" for y in years})
     monkeypatch.setattr(kr_db, "load_status", lambda: {"trading_days_total": 10})
     monkeypatch.setattr(kr_db, "save_status", lambda last_date, days: None)
@@ -193,6 +193,48 @@ def test_daily_fallback_receives_the_stored_reference_and_verified_rows_are_save
     kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=date(2026, 9, 24))
     assert seen["reference"] is prior, "저장본이 대조 기준으로 넘어간다"
     assert calls["appended"], "검증된 후보는 저장된다"
+
+
+def _first_session_2027(monkeypatch, prior):
+    """올해 파일은 비어 있고 마지막 세션은 전년도(12-30)에 있다."""
+    last_year = prior.assign(Date=pd.Timestamp("2026-12-30"))
+    monkeypatch.setattr(kr_db, "load_year", lambda year, **kwargs: last_year if year == 2026 else prior.iloc[:0])
+    monkeypatch.setattr(kr_db, "get_last_date", lambda year=None: None)
+    monkeypatch.setattr(krx_calendar, "trading_days", lambda start, end: [])
+
+
+def test_first_session_of_the_year_falls_back_on_last_years_universe(kr_stubs, monkeypatch):
+    calls, prior = kr_stubs
+    _first_session_2027(monkeypatch, prior)
+    seen = {}
+
+    def fallback(code_meta, target_date=None, reference=None):
+        seen.update(meta=code_meta, reference=reference)
+        frame = _frame([{"Code": "005930", "Name": "삼성전자", "Market": "KOSPI",
+                         "Date": "2027-01-04", "Close": 86_000.0}])
+        frame.attrs["kr_price_basis"]["verified"] = True
+        return frame
+    monkeypatch.setattr(kr_collector, "collect_daily_fallback", fallback)
+    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=date(2027, 1, 4))
+    assert seen["meta"] == {"005930": {"Name": "삼성전자", "Market": "KOSPI"}}
+    assert list(seen["reference"]["Date"]) == [pd.Timestamp("2026-12-30")]
+    assert calls["appended"]
+
+
+def test_first_session_of_the_year_fills_codes_missing_from_the_source(kr_stubs, monkeypatch):
+    calls, prior = kr_stubs
+    prior = pd.concat([prior, prior.assign(Code="247540", Name="에코프로비엠", Market="KOSDAQ")], ignore_index=True)
+    _first_session_2027(monkeypatch, prior)
+    snapshot = pd.DataFrame({"Code": ["005930"], "Name": ["삼성전자"], "Market": ["KOSPI"],
+                             "Date": [pd.Timestamp("2027-01-04")], "Close": [86_000.0]})
+    snapshot.attrs["krx_snapshot"] = {"version": 1, "provider": "fdr_krx_cache", "source_date": "2027-01-04"}
+    monkeypatch.setattr(kr_collector, "collect_daily", lambda: snapshot)
+    asked = []
+    monkeypatch.setattr(kr_collector, "collect_missing_today",
+                        lambda codes, meta, *a, **k: asked.append((codes, meta["247540"]["Market"])) or pd.DataFrame())
+    monkeypatch.setattr(kr_main, "_require_daily_coverage", lambda *a, **k: None)
+    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=date(2027, 1, 4))
+    assert asked == [(["247540"], "KOSDAQ")]
 
 
 def test_unverified_fallback_still_holds(kr_stubs, monkeypatch):
