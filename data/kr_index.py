@@ -255,7 +255,8 @@ def fill_from_fallback(raw: pd.DataFrame, start: date, end: date,
             return raw
         ours = raw[raw["Ticker"] == symbol].set_index("Date")["Close"].astype(float)
         theirs = other.set_index("Date")["Close"].astype(float)
-        common = ours.index.intersection(theirs.index)
+        # 확정 전 날은 두 원천이 장중 값으로 다를 수 있어 대조에도 쓰지 않는다.
+        common = [day for day in ours.index.intersection(theirs.index) if day < unsettled_from]
         if len(common) < FALLBACK_MIN_OVERLAP or not all(
                 math.isclose(ours.at[day], theirs.at[day], rel_tol=PRICE_BASIS_REL_TOL) for day in common):
             logger.warning("kr_index_fallback_mismatch")

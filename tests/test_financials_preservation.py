@@ -624,6 +624,35 @@ def test_fallback_tail_uses_live_snapshot_of_that_session_or_later(monkeypatch, 
     assert universe.attrs["source_date"] == observed
 
 
+@pytest.mark.parametrize("observed, snap, ok", [
+    (date(2026, 12, 30), date(2027, 1, 1), True),     # 그날 스냅숏이 마지막 세션을 증명한다
+    (date(2026, 12, 30), date(2027, 1, 4), False),    # 새해 첫 거래일이 이미 있다
+    (date(2026, 12, 29), date(2027, 1, 1), False),    # 폴백일보다 오래된 스냅숏
+])
+def test_new_year_with_fallback_on_the_last_session(monkeypatch, observed, snap, ok):
+    from data import kr_db
+    live = pd.DataFrame([{"Code": "000660", "Stocks": 7, "Marcap": 900, "Date": observed}])
+    new_year_kr(monkeypatch, date(2026, 12, 29), observed, live)
+    tail = fallback_tail(date(2026, 12, 29), date(2026, 12, 30))
+    monkeypatch.setattr(kr_db, "load_year", lambda y, strict=False: tail if y == 2026 else tail.iloc[:0])
+    if ok:
+        universe = kr._load_verified_universe(1000, snap, upload=False)
+        assert list(universe["Code"]) == ["000660"] and universe.attrs["source_date"] == observed
+    else:
+        with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+            kr._load_verified_universe(1000, snap, upload=False)
+
+
+def test_new_year_with_fallback_tail_and_closed_day_snapshot_is_unverified(monkeypatch):
+    # 1월 1일 스냅숏은 휴장이라 비어 있다. 12-30 이 폴백일이면 그 세션을 증명할 자료가 없다.
+    from data import kr_db
+    new_year_kr(monkeypatch, date(2026, 12, 29), date(2027, 1, 1), closed_day_snapshot(date(2027, 1, 1)))
+    tail = fallback_tail(date(2026, 12, 29), date(2026, 12, 30))
+    monkeypatch.setattr(kr_db, "load_year", lambda y, strict=False: tail if y == 2026 else tail.iloc[:0])
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, date(2027, 1, 1), upload=False)
+
+
 def test_fallback_tail_with_older_snapshot_is_unverified(monkeypatch):
     # 스냅숏이 폴백일보다 오래됐으면 폴백일 세션의 유니버스는 아무도 증명하지 못한다.
     setup_kr(monkeypatch, fallback_tail(date(2026, 9, 29), date(2026, 9, 30)), observed=date(2026, 9, 29))
