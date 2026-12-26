@@ -223,7 +223,8 @@ def run_ohlc_rebase(args):
             if code is None and len(error.args) == 1:
                 code = error.args[0]
             logger.error("market_failed",
-                         extra={"failure_code": code if isinstance(code, str) else None})
+                         extra={"failure_code": code if isinstance(code, str) else None,
+                                "public_metrics": {"failed_market": market}})
             failures.append(error)
     if failures:
         raise failures[0]
@@ -279,7 +280,8 @@ def run_ohlc_update(args):
                 if code is None and len(error.args) == 1:
                     code = error.args[0]
                 logger.error("market_failed",
-                             extra={"failure_code": code if isinstance(code, str) else None})
+                             extra={"failure_code": code if isinstance(code, str) else None,
+                                    "public_metrics": {"failed_market": market}})
                 failures.append(error)
         else:
             logger.info(f"[DryRun] {market.upper()} ohlc update 시뮬레이션")

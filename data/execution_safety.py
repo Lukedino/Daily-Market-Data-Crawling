@@ -189,8 +189,9 @@ _PUBLIC_METRICS = (
     ("kr_provisional_sessions", _metric_count),
     ("kr_rows_dropped", _metric_count),
     ("kr_final_rows", _metric_count),
-    # 가격 기준 대조(2026-11-09 crypto price_basis_mismatch 진단). 종목명은 크립토만.
+    # 시장별로 도는 작업(OHLC·재무)에서 실패한 시장.
     ("failed_market", _metric_failed_market),
+    # 가격 기준 대조(2026-11-09 crypto price_basis_mismatch 진단). 종목명은 크립토만.
     ("basis_market", _metric_market),
     ("basis_compared", _metric_count),
     ("basis_mismatched", _metric_count),

@@ -201,7 +201,7 @@ def test_rebase_mode_runs_the_whole_universe_per_market_without_touching_the_cur
     assert seen == [("us", ["AAA", "BBB"], 2020, True), ("crypto", ["BTC-USD"], 2020, True)]
 
 
-def test_rebase_mode_keeps_going_when_one_market_fails(monkeypatch):
+def test_rebase_mode_keeps_going_when_one_market_fails(monkeypatch, caplog):
     started = []
     monkeypatch.setattr(oc, "load_tickers", lambda market: [market])
     def rebase(market, tickers, start_year, upload):
@@ -215,6 +215,7 @@ def test_rebase_mode_keeps_going_when_one_market_fails(monkeypatch):
     with pytest.raises(oc.CollectionIncompleteError, match="rebase_incomplete"):
         entry.run_ohlc_rebase(SimpleNamespace(dry_run=False, market="all", start_year=2020, upload_drive=True))
     assert started == ["us", "crypto"]
+    assert [r.public_metrics for r in caplog.records if r.msg == "market_failed"] == [{"failed_market": "us"}]
 
 
 def test_rebase_mode_dry_run_touches_nothing(monkeypatch):

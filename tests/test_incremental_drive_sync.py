@@ -110,7 +110,7 @@ def test_one_of_hundred_missing_still_publishes_the_verified_ninety_nine(harness
     assert calls == {"append": 1, "upload_years": 1, "update_status": 1, "upload_status": 1}
 
 
-def test_one_market_failure_does_not_stop_the_other(monkeypatch):
+def test_one_market_failure_does_not_stop_the_other(monkeypatch, caplog):
     """market=all 은 시장마다 독립이다 — 2026-09-22 실행은 US 에서 죽어 크립토가
     시작조차 못 했다. 실패는 여전히 잡을 실패시키되 남은 시장은 수집을 마친다."""
     started = []
@@ -124,6 +124,7 @@ def test_one_market_failure_does_not_stop_the_other(monkeypatch):
     with pytest.raises(oc.CollectionIncompleteError, match="collection_incomplete"):
         entry.run_ohlc_update(SimpleNamespace(dry_run=False, market="all", upload_drive=True))
     assert started == ["us", "crypto"]
+    assert [r.public_metrics for r in caplog.records if r.msg == "market_failed"] == [{"failed_market": "us"}]
 
 
 def test_mass_missing_is_a_collection_fault_and_still_writes_nothing(harness):
