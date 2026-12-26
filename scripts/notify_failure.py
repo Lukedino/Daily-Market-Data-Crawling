@@ -49,6 +49,12 @@ JOBS: dict[str, dict[str, str]] = {
         "impact": "이번 달 재무·ratios 스냅샷 일부 또는 전부 미수집 · 다음 자동 실행은 다음 달 1일",
         "action": "로그에서 실패한 시장을 확인해 그 시장만 Financials Update 수동 재실행",
     },
+    "kr-filings": {
+        "title": "KR 접수 기록 수집 실패",
+        "target": "정기보고서 접수 기록",
+        "impact": "시세·재무 수집과는 무관 · 접수 기록만 멈춤, 다음 실행이 마지막 완료 지점부터 이어 받음",
+        "action": "로그의 <code>code=</code> 값으로 원인 확인. <code>kr_filings_vanished</code>(하루치가 모두 사라짐)·<code>kr_filings_backfill_required</code> 이면 KR Filings 를 backfill 로 그 연도에 다시 실행",
+    },
     "sector-meta": {
         "title": "섹터 태그 수집 실패",
         "target": "",

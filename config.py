@@ -52,6 +52,7 @@ DRIVE_PATHS = {
     "ohlc_meta":     "_meta",         # DB 상태 메타 (db_status.json)
     "us_financials": "us/financials", # US 분기 재무제표
     "kr_financials": "kr/financials", # KR 분기 재무제표 (섹터리더 2단계 KR)
+    "kr_filings":    "kr_dart",       # 한국 정기보고서 접수 기록 (접수 연도별, kr/ 아래에 두면 기존 읽기에 걸린다)
     "us_ratios":     "us/ratios",     # US 재무비율 스냅샷
     "crypto_ratios": "crypto/ratios", # Crypto 시장 데이터 스냅샷
 }

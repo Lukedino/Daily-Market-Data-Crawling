@@ -43,6 +43,11 @@ main.py — 수집 전용 CLI 진입점
 
   # KR 지수 증분(마지막 저장일 앞 5거래일 재조회)
   python main.py --mode kr-index-daily --upload-drive
+
+  # 한국 정기보고서 접수 기록 — 접수 연도 하나 / 최근분 / 읽기 전용(--plan)
+  python main.py --mode kr-filings-backfill --year 2019 --upload-drive
+  python main.py --mode kr-filings-recent --upload-drive
+  python main.py --mode kr-filings-backfill --year 2019 --plan --sample 5 --upload-drive
 """
 
 import argparse
@@ -885,6 +890,22 @@ def run_kr_index(args):
     kr_index.run_backfill(start, end, upload=upload)
 
 
+def run_kr_filings(args):
+    """한국 정기보고서 접수 기록 — data/kr_filings.py. 실패는 고정 코드로 raise."""
+    from data import kr_filings
+    options = {"upload": args.upload_drive, "plan": args.plan}
+    if args.budget is not None:
+        options["budget"] = args.budget
+    if args.mode == "kr-filings-backfill":
+        kr_filings.run_backfill(args.year, sample=args.sample, **options)
+        return
+    if args.sample:      # 표본 대조는 과거분 읽기 전용에만 있다. 조용히 무시하지 않는다
+        raise kr_filings.KrFilingsError("kr_filings_arguments_invalid")
+    if args.overlap_days is not None:
+        options["overlap"] = args.overlap_days
+    kr_filings.run_recent(**options)
+
+
 def run_sector_meta(args):
     """
     US/Crypto 종목 메타데이터 수집 (주 1회 실행).
@@ -989,7 +1010,7 @@ def main():
         "--mode",
         choices=["bootstrap", "ohlc-backfill", "ohlc-rebase", "ohlc-update", "ohlc-new-backfill",
                  "financials-update", "kr-daily", "kr-backfill", "kr-settle", "sector-meta",
-                 "kr-index-daily", "kr-index-backfill"],
+                 "kr-index-daily", "kr-index-backfill", "kr-filings-backfill", "kr-filings-recent"],
         required=True,
         help=(
             "bootstrap: 과거 연도 일괄 수집 / "
@@ -1003,7 +1024,9 @@ def main():
             "kr-settle: KR 잠정값을 공식 일봉(FinanceData/marcap)으로 정정 (--start-date 하한) / "
             "sector-meta: US/Crypto 종목 메타데이터 수집 (Sector/Industry, 주 1회) / "
             "kr-index-daily: KR 지수(KOSPI·KOSDAQ) 일봉 증분 / "
-            "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01)"
+            "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01) / "
+            "kr-filings-backfill: 한국 정기보고서 접수 기록, 접수 연도 하나 (--year) / "
+            "kr-filings-recent: 한국 정기보고서 접수 기록, 마지막 완료 지점부터 어제까지"
         ),
     )
 
@@ -1014,7 +1037,7 @@ def main():
     )
     parser.add_argument(
         "--year", type=int, metavar="YYYY",
-        help="bootstrap: 직접 단일 연도 지정",
+        help="bootstrap·kr-filings-backfill: 직접 단일 연도 지정",
     )
     parser.add_argument(
         "--years-range", type=int, metavar="N",
@@ -1070,7 +1093,19 @@ def main():
     # Drive & 기타
     parser.add_argument(
         "--plan", action="store_true",
-        help="kr-settle: 운영과 같은 경로로 계획·대조만 하고 쓰지 않음",
+        help="kr-settle·kr-filings-*: 운영과 같은 경로로 계획·대조만 하고 쓰지 않음",
+    )
+    parser.add_argument(
+        "--sample", type=int, default=0, metavar="N",
+        help="kr-filings-backfill --plan: 정정이 여러 번 있는 회사 N곳을 회사 지정 조회와 대조(건수만)",
+    )
+    parser.add_argument(
+        "--overlap-days", type=int, metavar="N",
+        help="kr-filings-recent: 마지막 완료 지점 앞으로 다시 받는 날 수 (기본: 7)",
+    )
+    parser.add_argument(
+        "--budget", type=int, metavar="N",
+        help="kr-filings-*: 이번 실행의 DART 호출 상한, 재시도 포함 (기본: 5000)",
     )
     parser.add_argument(
         "--drop-closed-dates", type=str, metavar="YYYY-MM-DD,...",
@@ -1137,6 +1172,8 @@ def main():
             run_sector_meta(args)
         elif args.mode in ("kr-index-daily", "kr-index-backfill"):
             run_kr_index(args)
+        elif args.mode in ("kr-filings-backfill", "kr-filings-recent"):
+            run_kr_filings(args)
 
 
 if __name__ == "__main__":

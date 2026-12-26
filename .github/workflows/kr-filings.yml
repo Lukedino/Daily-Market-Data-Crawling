@@ -1,0 +1,102 @@
+name: "KR Filings — 한국 정기보고서 접수 기록"
+
+# 지금은 수동 실행만 켜져 있다. 켜는 순서와 되돌리는 방법은 docs/kr-dart-filings.md.
+# 매일 예약을 켜려면(과거분이 모두 끝난 뒤) 아래 schedule 세 줄의 주석을 푼다 — 예약 실행은 늘 최근분·쓰기다.
+on:
+  # schedule:
+  #   # 매일 UTC 22:40 (KST 07:40) — 전날 접수가 끝난 뒤
+  #   - cron: '40 22 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'backfill: 접수 연도 하나 / recent: 마지막 완료 지점부터 어제까지'
+        type: choice
+        options: [backfill, recent]
+        default: backfill
+      year:
+        description: 'backfill 의 접수 연도 (2016~)'
+        required: false
+        default: ''
+      read_only:
+        description: '읽기 전용 (조회·대조만, 쓰지 않음)'
+        type: boolean
+        default: true
+      sample:
+        description: '읽기 전용 backfill 에서 회사 지정 조회와 대조할 회사 수 (0~20)'
+        required: false
+        default: '0'
+
+permissions:
+  contents: read
+
+# 다른 수집과 파일을 나눠 쓰지 않으므로 daily-market-drive-writer 줄을 막지 않게 따로 선다.
+# kr_dart/ 에 쓰는 것은 이 줄 하나뿐이어야 한다(업로드에 조건부 교체가 없다).
+concurrency:
+  group: daily-market-kr-filings-writer
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  kr-filings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: KR Filings
+        env:
+          GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          DART_API_KEY:                ${{ secrets.DART_API_KEY }}
+          MODE:                        ${{ inputs.mode || 'recent' }}
+          YEAR:                        ${{ inputs.year }}
+          READ_ONLY:                   ${{ github.event_name == 'schedule' && 'false' || inputs.read_only }}
+          SAMPLE:                      ${{ inputs.sample || '0' }}
+        # 입력은 run: 에 직접 보간하지 않고 env 로 받아 형식을 확인한 뒤 배열 인자로 넘긴다.
+        run: |
+          set -euo pipefail
+          # 그 모드가 쓰는 입력만 본다. 값의 범위는 main.py 가 마지막으로 확인한다.
+          case "$MODE" in
+            backfill)
+              [[ "$YEAR" =~ ^20[0-9]{2}$ ]] || { echo "invalid year"; exit 1; }
+              [[ "$SAMPLE" =~ ^[0-9]{1,2}$ ]] || { echo "invalid sample"; exit 1; }
+              ARGS=(--mode kr-filings-backfill --upload-drive --year "$YEAR" --sample "$SAMPLE")
+              ;;
+            recent) ARGS=(--mode kr-filings-recent --upload-drive) ;;
+            *) echo "invalid mode"; exit 1 ;;
+          esac
+          # 쓰기는 정확히 false 일 때만 한다.
+          if [ "$READ_ONLY" != "false" ]; then ARGS+=(--plan); fi
+          python main.py "${ARGS[@]}"
+      - name: Upload log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kr-filings-log-${{ github.run_id }}
+          path: collection.log
+          retention-days: 14
+      # 사람이 보고 있는 수동 과거분·읽기 전용은 알리지 않는다.
+      - name: Notify failure
+        if: failure() && (github.event_name == 'schedule' || (inputs.mode == 'recent' && !inputs.read_only))
+        env:
+          TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "텔레그램 시크릿 미설정 - 실패 알림 생략"
+            exit 0
+          fi
+          if [ -f scripts/notify_failure.py ] && command -v python3 > /dev/null && python3 scripts/notify_failure.py --job kr-filings; then
+            :
+          else
+            MSG="🔴 [Daily-Market] KR 접수 기록 수집 실패 · 실행 로그: ${RUN_URL}"
+            curl --silent --fail -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${MSG}" --data-urlencode "disable_web_page_preview=true" > /dev/null 2>&1 || { echo "텔레그램 실패 알림 전송 실패"; exit 1; }
+          fi

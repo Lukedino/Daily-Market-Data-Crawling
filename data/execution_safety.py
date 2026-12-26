@@ -57,7 +57,7 @@ _SOURCES = {
     "main.py", "execution_safety.py", "collector.py", "historical.py", "storage.py",
     "progress.py", "drive_uploader.py", "ohlc_collector.py", "ohlc_db.py",
     "kr_collector.py", "kr_db.py", "financials_collector.py", "financials_db.py",
-    "kr_financials_collector.py", "kr_index.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
+    "kr_financials_collector.py", "kr_filings.py", "kr_index.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
 }
 _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "collection_started", "collection_completed", "dry_run", "status_requested",
@@ -74,7 +74,11 @@ _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "kr_official_stale", "kr_official_planned", "kr_closed_sessions_dropped",
            "kr_index_up_to_date", "kr_index_closed_rows_excluded", "kr_index_saved", "kr_index_stored_sessions_kept",
            "kr_index_fallback_used", "kr_index_fallback_failed", "kr_index_fallback_mismatch",
-           "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed"}
+           "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed",
+           "kr_filings_window_matched", "kr_filings_window_failed", "kr_filings_file_failed",
+           "kr_filings_month_unfinished",
+           "kr_filings_checked", "kr_filings_unchanged", "kr_filings_planned", "kr_filings_saved",
+           "kr_filings_sample_compared", "kr_filings_finished"}
 # Every snake_case code raised anywhere in data/, scripts/ and main.py. A code that is
 # missing here is silently dropped from the artifact, so a failure shows as a bare
 # operation_failed with no cause — that is how the 2026-09-22 OHLC outage stayed opaque
@@ -103,7 +107,16 @@ _ERROR_CODES = {
     "kr_baseline_empty_response", "kr_baseline_failed", "kr_baseline_filename_invalid",
     "kr_baseline_invalid", "kr_baseline_schema_invalid", "kr_baseline_state_mismatch",
     "kr_baseline_unavailable", "kr_collection_empty_unverified", "kr_coverage_gap",
-    "kr_coverage_insufficient", "kr_index_baseline_absent", "kr_index_basis_mismatch",
+    "kr_coverage_insufficient",
+    "kr_filings_arguments_invalid", "kr_filings_backfill_required", "kr_filings_baseline_invalid",
+    "kr_filings_blackout_day", "kr_filings_budget_reached", "kr_filings_conflict",
+    "kr_filings_corp_list_invalid", "kr_filings_drive_failed", "kr_filings_file_changed",
+    "kr_filings_incomplete", "kr_filings_key_absent", "kr_filings_key_rejected", "kr_filings_month_empty",
+    "kr_filings_publish_failed", "kr_filings_publish_unverified", "kr_filings_quota_exceeded",
+    "kr_filings_request_rejected", "kr_filings_response_invalid", "kr_filings_response_too_large",
+    "kr_filings_slot_absent", "kr_filings_source_failed", "kr_filings_stage_invalid",
+    "kr_filings_sample_mismatch", "kr_filings_vanished",
+    "kr_index_baseline_absent", "kr_index_basis_mismatch",
     "kr_index_incomplete", "kr_index_slot_absent", "kr_index_source_failed",
     "kr_index_values_invalid", "kr_local_filename_invalid", "kr_official_invalid", "kr_closed_session_unverified", "kr_prelisting_row_unverified",
     "kr_official_stale", "kr_official_unavailable", "kr_read_failed", "kr_save_failed",
@@ -157,6 +170,13 @@ def _metric_failed_market(value):
     return value if isinstance(value, str) and value in {"us", "crypto", "kr"} else None
 
 
+_FILINGS_FILE = re.compile(r"kr_filings_[0-9]{4}\.parquet")
+
+
+def _metric_filings_file(value):
+    return value if isinstance(value, str) and _FILINGS_FILE.fullmatch(value) else None
+
+
 _CRYPTO_TICKER = re.compile(r"[A-Z0-9]{1,20}-USDT?")
 _MAX_PUBLIC_TICKERS = 40
 
@@ -200,6 +220,27 @@ _PUBLIC_METRICS = (
     ("basis_mismatch_from", _metric_date),
     ("basis_mismatch_to", _metric_date),
     ("basis_tickers", _metric_crypto_tickers),
+    # 정기보고서 접수 기록(2026-12-27). 연도 파일 이름·날짜·건수만 — 회사 이름과 번호는 남기지 않는다.
+    ("filings_file", _metric_filings_file),
+    ("filings_from", _metric_date),
+    ("filings_to", _metric_date),
+    ("filings_rows", _metric_count),
+    ("filings_added", _metric_count),
+    ("filings_changed", _metric_count),
+    ("filings_missing", _metric_count),
+    ("filings_unparsed", _metric_count),
+    ("filings_unparsed_listed", _metric_count),
+    ("filings_no_code", _metric_count),
+    ("filings_unknown_corp", _metric_count),
+    ("filings_calls", _metric_count),
+    ("filings_windows", _metric_count),
+    ("filings_windows_left", _metric_count),
+    ("sample_companies", _metric_count),
+    ("sample_matched", _metric_count),
+    ("sample_window_only", _metric_count),
+    ("sample_company_only", _metric_count),
+    ("sample_amended", _metric_count),
+    ("sample_with_original", _metric_count),
 )
 
 
