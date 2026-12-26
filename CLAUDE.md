@@ -39,7 +39,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
     ├─ kr_index/    ← KR 지수 KOSPI(^KS11)·KOSDAQ(^KQ11) 일봉 (OHLC 스키마, 연도별 parquet, 2026-12-06)
     │   └─ kr_index_YYYY.parquet   (2024~2030 빈 슬롯은 kr_index_placeholders/ — 수동 업로드)
     ├─ kr_dart/     ← 한국 정기보고서 접수 기록 (접수 연도별, 2026-12-27)
-    │   └─ kr_filings_YYYY.parquet   (2016~2027 빈 슬롯은 kr_filings_placeholders/ — 수동 업로드)
+    │   └─ kr_filings_YYYY.parquet   (2016~2030 빈 슬롯은 kr_filings_placeholders/ — 수동 업로드)
     └─ _meta/       ← DB 상태 메타 (db_status.json)
 ```
 
@@ -224,7 +224,7 @@ Market | MarketId | Rank | Date
 `data/kr_filings.py` — 정기공시의 접수번호·접수일·정정 여부만 모은다(금액 없음). 열의 뜻, 켜는 순서, 실패 코드는 [docs/kr-dart-filings.md](docs/kr-dart-filings.md).
 불변식: 접수번호는 지우지 않는다(없어지면 `missing`) · 상장 여부로 거르지 않는다 · 원천이 알려 준 건수와 일치한 구간만 저장한다 · 같은 입력이면 쓰기 0회 ·
 완료 지점은 자료와 같은 파일의 메타데이터에 둔다 · `kr/financials/` 아래에 두지 않는다(그 폴더는 모르는 파일 이름을 만나면 멈춘다).
-월간 재무와 같은 DART 키를 쓰므로 과거분은 매달 1~2일에 돌지 않는다.
+월간 재무와 같은 DART 키를 쓰므로 과거분은 매달 1~2일에 돌지 않는다. 월간 재무를 손으로 돌리는 날에도 함께 돌리지 않는다.
 
 ---
 

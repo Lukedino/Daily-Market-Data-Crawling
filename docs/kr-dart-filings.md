@@ -34,24 +34,28 @@ DART 재무 API 는 늘 마지막 정정본을 주므로, 정정 전 값을 받�
 - **과거분(`kr-filings-backfill --year`)** 은 달 단위로 받는다. 덜 끝난 연도면 남은 달만 이어 받고, 다 끝난 연도를 다시 돌리면 전부 다시 확인한다.
   오래된 구간을 저절로 돌아가며 재검사하지는 않는다. 필요하면 그 연도를 다시 돌린다.
 - **최근분(`kr-filings-recent`)** 은 마지막 완료 지점 7일 앞부터 오늘까지 하루씩 받는다. 85일 넘게 멈췄거나 과거분이 없으면
-  `kr_filings_backfill_required` 로 멈춘다.
+  `kr_filings_backfill_required` 로 멈춘다. 전년도와 올해에서 완료 지점 앞의 달이 하나라도 덜 끝났을 때도 같다
+  (로그의 `kr_filings_month_unfinished` 가 그 달이다). 새해에 올해 파일이 없으면 전년도 몫은 저장하고 `kr_filings_slot_absent` 로 끝난다.
 - **읽기 전용(`--plan`)** 은 조회와 대조만 한다. 호출 수는 그대로 든다. `--sample N` 은 정정이 여러 번 있는 회사 N곳을 회사 지정 조회로
   다시 받아 접수번호 집합을 견주고 건수만 남긴다. `sample_company_only` 가 0 이 아니면 구간 조회가 번호를 빠뜨린 것이다.
   `--dry-run` 은 다른 모드와 같이 아무것도 부르지 않는다.
 - 여러 쪽을 넘기는 동안 쪽 번호·전체 건수·전체 쪽 수가 같고 고유 접수번호 수가 전체 건수와 같아야 한다. 끝이 최근 7일 안이면
   1쪽을 다시 받아 견준다. 다르면 구간을 처음부터 다시 받는다(최대 3번).
+- 0건은 한 번 더 물어 또 0건일 때만 받아들이고, 그 달도 끝난 것으로 적는다. 모은 자료가 하나도 없는데 전부 0건이면 적지 않는다.
 - 완료 지점과 확인 시각은 parquet 스키마 메타데이터 `kr_filings_months` 에 달별로 둔다. 자료와 같은 파일이라 따로 앞서 가지 않는다.
-  행이 그대로이고 완료 지점만 나아간 최근분은 7일이 찰 때(와 연말)만 올린다. 다음 실행이 저장된 지점부터 다시 받으므로 빈틈은 없다.
+  행이 바뀌거나 완료 지점이 나아가면 쓴다. 같은 날 같은 자료를 다시 받으면 쓰지 않는다.
   `checked_at` 은 마지막으로 **저장한** 확인 시각이다. 바뀐 것이 없어 쓰지 않은 확인은 실행 로그에만 남는다.
 - 호출 상한은 **한 번 실행마다** 5,000회(재시도 포함, `--budget`)다. 하루 여러 번 돌린 합은 세지 않는다. 과거분은 매달 1~2일(KST)에
-  돌지 않는다. 월간 재무 수집이 같은 키를 쓰기 때문이다. 상한이나 한도 초과로 멈추면 끝난 달까지 저장하고 **실패로 끝난다** — 다시 돌리면 이어 간다.
+  돌지 않는다. 월간 재무 수집이 같은 키를 쓰기 때문이다. **월간 재무를 다른 날 손으로 돌린다면 그날은 과거분을 돌리지 않는다**(코드가 막아 주지 않는다). 상한이나 한도 초과로 멈추면 끝난 달까지 저장하고 **실패로 끝난다** — 다시 돌리면 이어 간다.
 - `kr_dart/` 에 쓰는 것은 이 워크플로 하나여야 한다. 교체 직전에 파일이 읽을 때와 같은지 보지만, 그 확인과 업로드 사이의 아주 짧은
-  틈은 남는다. 과거분이 도는 동안 로컬에서 `--upload-drive` 로 돌리거나 손으로 파일을 바꾸지 않는다.
+  틈은 남는다. 줄 세우기는 Actions 안에서만 통하므로, 로컬에서 `--upload-drive` 로 쓰기 실행을 하면 워크플로와 겹칠 수 있다. 워크플로가
+  돌지 않을 때만 하고, 손으로 파일을 바꾸지 않는다.
 
 ## 자주 볼 코드
 
 | 코드 | 할 일 |
 |---|---|
+| `kr_filings_backfill_required` | 로그에 `kr_filings_month_unfinished` 가 있으면 그 달의 연도를 backfill 로 다시 돌린다 |
 | `kr_filings_slot_absent` | 로그의 `filings_file` 을 Drive `kr_dart/` 에 올린다 |
 | `kr_filings_budget_reached`·`kr_filings_quota_exceeded` | 끝난 달은 저장됐다. 다음 날 같은 연도를 다시 돌린다 |
 | `kr_filings_incomplete` | 받는 동안 목록이 계속 바뀌었다. 저녁이나 다음 날 다시 돌린다 |
@@ -61,14 +65,14 @@ DART 재무 API 는 늘 마지막 정정본을 주므로, 정정 전 값을 받�
 
 ## 켜는 순서
 
-1. Drive `[Database] Market Crawling Data/` 에 폴더 `kr_dart` 를 만들고 `kr_filings_placeholders/` 의 12개(2016~2027)를 올린다.
+1. Drive `[Database] Market Crawling Data/` 에 폴더 `kr_dart` 를 만들고 `kr_filings_placeholders/` 의 15개(2016~2030)를 올린다.
 2. Actions → `KR Filings` 를 `backfill`, 한 연도, `read_only=true`, `sample=5` 로 한 번. `sample_company_only=0` 이고
    `sample_with_original` 이 0 보다 큰지 본다. `filings_unparsed_listed` 가 크면 이름 해석부터 고친다.
 3. 같은 연도를 `read_only=false` 로 돌리고, 한 번 더 돌려 `kr_filings_unchanged` 가 나오는지 본다.
-4. 나머지 연도를 하나씩 돌린다. 올해까지 끝낸다.
+4. 나머지 연도를 하나씩 돌린다. 올해까지 끝낸다. 로그에 `filings_rows=0` 인 달이 있으면 원천 화면에서 정말 0건인지 본다.
 5. `recent` 를 `read_only=false` 로 한 번 돌려 확인한 뒤, 워크플로의 `schedule` 세 줄 주석을 푼다(예약 실행은 늘 최근분·쓰기).
    외부 디스패처로 부른다면 `mode=recent`, `read_only=false` 를 넘긴다.
-6. 2028년 전에 `python scripts/make_kr_filings_placeholders.py --years 2028` 로 다음 슬롯을 만들어 올린다.
+6. 2031년 전에 `python scripts/make_kr_filings_placeholders.py --years 2031` 로 다음 슬롯을 만들어 올린다.
 
 되돌리기: 워크플로를 끄고(`gh workflow disable`) `kr_dart/` 폴더를 지운다. 다른 수집은 이 폴더를 읽지 않는다.
 
