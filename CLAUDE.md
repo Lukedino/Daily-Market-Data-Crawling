@@ -38,6 +38,8 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
     │   └─ ratios/crypto_ratios_YYYY.parquet      (위와 같음)
     ├─ kr_index/    ← KR 지수 KOSPI(^KS11)·KOSDAQ(^KQ11) 일봉 (OHLC 스키마, 연도별 parquet, 2026-12-06)
     │   └─ kr_index_YYYY.parquet   (2024~2030 빈 슬롯은 kr_index_placeholders/ — 수동 업로드)
+    ├─ kr_dart/     ← 한국 정기보고서 접수 기록 (접수 연도별, 2026-12-27)
+    │   └─ kr_filings_YYYY.parquet   (2016~2027 빈 슬롯은 kr_filings_placeholders/ — 수동 업로드)
     └─ _meta/       ← DB 상태 메타 (db_status.json)
 ```
 
@@ -68,6 +70,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 | `kr-daily.yml` | 외부 디스패처 → workflow_dispatch, 평일 UTC 14:00 (KST 23:00) | KR 일별 스냅샷 수집 + 자동 갭 보정 (2026-10-21 cron 16:30 KST 에서 이관 — FDR 당일 CSV 최종 갱신 ~22:30 KST 뒤, Mr.Market 크롤러 23:30 KST 앞) |
 | `kr-backfill.yml` | workflow_dispatch | KR 누락 구간 과거 수집 |
 | `kr-index-backfill.yml` | workflow_dispatch | KR 지수(KOSPI·KOSDAQ) 일봉 1회성 백필(기본 2024-01-01~) |
+| `kr-filings.yml` | workflow_dispatch (매일 예약은 주석으로 꺼 둠) | 한국 정기보고서 접수 기록. `kr_dart/` 만 쓰므로 별도 그룹 `daily-market-kr-filings-writer` ([사용법](docs/kr-dart-filings.md)) |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 월~토 UTC 22:23 (KST 다음 날 07:23) | US/Crypto OHLC 일별 수집 |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 매일 UTC 00:41 (KST 09:41) | Crypto 전용 — 전일 확정 캔들 수집 |
 | `ohlc-backfill.yml` | workflow_dispatch | US/Crypto OHLC 과거 수집 |
@@ -118,6 +121,11 @@ python main.py --mode ohlc-new-backfill --market us --upload-drive
 # KR 지수(KOSPI·KOSDAQ) — 1회성 백필 / 증분
 python main.py --mode kr-index-backfill --start-date 2024-01-01 --upload-drive
 python main.py --mode kr-index-daily --upload-drive
+
+# 한국 정기보고서 접수 기록 — 접수 연도 하나 / 최근분 / 읽기 전용
+python main.py --mode kr-filings-backfill --year 2019 --upload-drive
+python main.py --mode kr-filings-recent --upload-drive
+python main.py --mode kr-filings-backfill --year 2019 --plan --sample 5 --upload-drive
 ```
 
 **로컬 테스트**: 전용 `.venv`(gitignore)에 고정 의존성을 설치해 돌린다. 전역 Python 의 FDR(0.9.110)로 돌리면 KR 원천 테스트 10건이 `fdr_version_unverified` 로 실패한다.
@@ -211,6 +219,15 @@ Market | MarketId | Rank | Date
 
 ---
 
+## 한국 정기보고서 접수 기록 (kr_dart, 2026-12-27)
+
+`data/kr_filings.py` — 정기공시의 접수번호·접수일·정정 여부만 모은다(금액 없음). 열의 뜻, 켜는 순서, 실패 코드는 [docs/kr-dart-filings.md](docs/kr-dart-filings.md).
+불변식: 접수번호는 지우지 않는다(없어지면 `missing`) · 상장 여부로 거르지 않는다 · 원천이 알려 준 건수와 일치한 구간만 저장한다 · 같은 입력이면 쓰기 0회 ·
+완료 지점은 자료와 같은 파일의 메타데이터에 둔다 · `kr/financials/` 아래에 두지 않는다(그 폴더는 모르는 파일 이름을 만나면 멈춘다).
+월간 재무와 같은 DART 키를 쓰므로 과거분은 매달 1~2일에 돌지 않는다.
+
+---
+
 ## 공식값 정정 (kr-daily · kr-backfill · kr-settle)
 
 당일 fdr 스냅숏은 **잠정값**이다(거래량은 공식보다 항상 작고, 일부 가격도 다르다). 공식 원천은
@@ -261,6 +278,7 @@ python scripts/verify_kr.py --drive --fix
 | `data/local/ohlc_db/us/us_YYYY.parquet` | US OHLC + MarketCap | 매일 |
 | `data/local/ohlc_db/crypto/crypto_YYYY.parquet` | Crypto OHLC + MarketCap | 매일 |
 | `data/local/ohlc_db/kr_index/kr_index_YYYY.parquet` | KR 지수 ^KS11·^KQ11 OHLC | 평일(kr-daily 스텝) |
+| `data/local/kr_dart/kr_filings_YYYY.parquet` | 한국 정기보고서 접수 기록(`--upload-drive` 없이 돌릴 때만) | 수동 |
 | `data/local/ohlc_db/us/us_sector_meta.parquet` | US Sector/Industry/Market 태그 | 주 1회 (일요일) |
 | `data/local/ohlc_db/crypto/crypto_sector_meta.parquet` | Crypto Market 태그 | 주 1회 (일요일) |
 
