@@ -899,6 +899,8 @@ def run_kr_filings(args):
     if args.mode == "kr-filings-backfill":
         kr_filings.run_backfill(args.year, sample=args.sample, **options)
         return
+    if args.sample:      # 표본 대조는 과거분 읽기 전용에만 있다. 조용히 무시하지 않는다
+        raise kr_filings.KrFilingsError("kr_filings_arguments_invalid")
     if args.overlap_days is not None:
         options["overlap"] = args.overlap_days
     kr_filings.run_recent(**options)

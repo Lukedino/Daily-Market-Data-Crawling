@@ -76,6 +76,7 @@ _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "kr_index_fallback_used", "kr_index_fallback_failed", "kr_index_fallback_mismatch",
            "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed",
            "kr_filings_window_matched", "kr_filings_window_failed", "kr_filings_file_failed",
+           "kr_filings_month_unfinished",
            "kr_filings_checked", "kr_filings_unchanged", "kr_filings_planned", "kr_filings_saved",
            "kr_filings_sample_compared", "kr_filings_finished"}
 # Every snake_case code raised anywhere in data/, scripts/ and main.py. A code that is
