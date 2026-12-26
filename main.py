@@ -223,7 +223,8 @@ def run_ohlc_rebase(args):
             if code is None and len(error.args) == 1:
                 code = error.args[0]
             logger.error("market_failed",
-                         extra={"failure_code": code if isinstance(code, str) else None})
+                         extra={"failure_code": code if isinstance(code, str) else None,
+                                "public_metrics": {"failed_market": market}})
             failures.append(error)
     if failures:
         raise failures[0]
@@ -279,7 +280,8 @@ def run_ohlc_update(args):
                 if code is None and len(error.args) == 1:
                     code = error.args[0]
                 logger.error("market_failed",
-                             extra={"failure_code": code if isinstance(code, str) else None})
+                             extra={"failure_code": code if isinstance(code, str) else None,
+                                    "public_metrics": {"failed_market": market}})
                 failures.append(error)
         else:
             logger.info(f"[DryRun] {market.upper()} ohlc update 시뮬레이션")
@@ -583,11 +585,19 @@ def run_kr_daily(args, today=None):
     reference = kr_db.load_year(current_year, strict=True)
     # 종목 범위 게이트의 기준. 연초에는 같은 해 거래일이 모자라므로 전년도 기준을 붙인다
     # (전년도 기준을 못 받으면 같은 해 기준만 — 오늘 수집을 그 때문에 막지는 않는다).
-    coverage_reference = reference
+    # 폴백 유니버스·가격 대조·누락 보완도 같은 이유로 전년도를 함께 본다 — 새해 첫 거래일에는
+    # 올해 저장본이 비어 있어, 붙이지 않으면 원천이 실패한 날 폴백할 종목이 하나도 없다.
+    prior_year = pd.DataFrame()
     if len(kr_db.session_counts(reference)) < kr_db.COVERAGE_BASELINE_SESSIONS:
         prev_year = current_year - 1
         if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
-            coverage_reference = pd.concat([kr_db.load_year(prev_year), reference], ignore_index=True)
+            prior_year = kr_db.load_year(prev_year)
+
+    def with_prior_year(frame):
+        parts = [part for part in (prior_year, frame) if not part.empty]
+        return pd.concat(parts, ignore_index=True) if len(parts) == 2 else (parts or [frame])[0]
+
+    reference = coverage_reference = with_prior_year(reference)
     fallback_meta = _recent_code_meta(reference, today)
     if fallback_meta:
         logger.info(f"[KrDaily] 폴백 유니버스 확보: {len(fallback_meta)}종목 (기존 parquet)")
@@ -611,7 +621,7 @@ def run_kr_daily(args, today=None):
         bdays = _fill_gap_from_source(bdays, coverage_reference, upload=args.upload_drive)
         if len(bdays) < missed:
             # 긴 장애 뒤 오늘 원천도 실패하면 야후 폴백은 복구분을 기준으로 삼아야 한다.
-            reference = kr_db.load_year(current_year, strict=True)
+            reference = with_prior_year(kr_db.load_year(current_year, strict=True))
             fallback_meta = _recent_code_meta(reference, today)
         if len(bdays) > 0:
             logger.info(
@@ -680,7 +690,7 @@ def run_kr_daily(args, today=None):
     #   직전 영업일 parquet에 있었으나 오늘 결과에 없는 종목을 yfinance로 재시도.
     #   마지막 거래일이 너무 오래된 종목(>7일)은 상장폐지로 간주하고 스킵.
     try:
-        prior = pd.DataFrame() if used_fallback else kr_db.load_year(current_year)
+        prior = pd.DataFrame() if used_fallback else with_prior_year(kr_db.load_year(current_year))
         if not prior.empty:
             today_ts = pd.Timestamp(today)
             prior_dates = prior["Date"].dropna().unique()

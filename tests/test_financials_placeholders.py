@@ -1,11 +1,11 @@
 """새해 첫 월간 재무 — 사람이 올린 0행 연도 슬롯을 읽고, 첫 행을 저장할 수 있다."""
 import logging
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-import main as entry
 from data import execution_safety, financials_db as db
 from scripts import make_financials_placeholders as maker
 
@@ -22,6 +22,15 @@ def test_empty_slot_is_readable_and_accepts_the_first_row(tmp_path, market, kind
         row |= {"Name": "Sample", "PE": 10.0}
     merged = db._merge(empty, pd.DataFrame([row]), kind, 2027)
     assert list(merged["Ticker"]) == ["AAA"]
+
+
+@pytest.mark.parametrize("year", [2027, 2028, 2029, 2030])
+@pytest.mark.parametrize("market,kind", maker.SLOTS)
+def test_committed_slots_are_empty_and_readable(market, kind, year):
+    root = Path(maker.__file__).resolve().parents[1] / "financials_placeholders"
+    path = root / market / kind / f"{market}_{kind}_{year}.parquet"
+    empty = db._read_path(path, kind, year)
+    assert empty.empty and list(empty.columns) == db._columns(kind)
 
 
 def test_failed_market_is_printed_in_the_public_log():
