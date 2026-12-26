@@ -221,6 +221,31 @@ def test_first_session_of_the_year_falls_back_on_last_years_universe(kr_stubs, m
     assert calls["appended"]
 
 
+def test_recovered_gap_keeps_last_year_in_the_reference(kr_stubs, monkeypatch):
+    """01-05 에 01-04 를 원천에서 복구한 뒤 다시 읽어도 전년도가 빠지지 않는다."""
+    calls, prior = kr_stubs
+    frames = {2026: prior.assign(Date=pd.Timestamp("2026-12-30")), 2027: prior.iloc[:0]}
+    monkeypatch.setattr(kr_db, "load_year", lambda year, **kwargs: frames[year])
+    monkeypatch.setattr(kr_db, "get_last_date", lambda year=None: None)
+    monkeypatch.setattr(krx_calendar, "trading_days", lambda start, end: [date(2027, 1, 4)])
+
+    def recover(days, reference, *, upload):
+        frames[2027] = prior.assign(Date=pd.Timestamp("2027-01-04"))
+        return []
+    monkeypatch.setattr(kr_main, "_fill_gap_from_source", recover)
+    seen = {}
+
+    def fallback(code_meta, target_date=None, reference=None):
+        seen["dates"] = list(reference["Date"].dt.strftime("%Y-%m-%d"))
+        frame = _frame([{"Code": "005930", "Name": "삼성전자", "Market": "KOSPI",
+                         "Date": "2027-01-05", "Close": 86_000.0}])
+        frame.attrs["kr_price_basis"]["verified"] = True
+        return frame
+    monkeypatch.setattr(kr_collector, "collect_daily_fallback", fallback)
+    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=date(2027, 1, 5))
+    assert seen["dates"] == ["2026-12-30", "2027-01-04"]
+
+
 def test_first_session_of_the_year_fills_codes_missing_from_the_source(kr_stubs, monkeypatch):
     calls, prior = kr_stubs
     prior = pd.concat([prior, prior.assign(Code="247540", Name="에코프로비엠", Market="KOSDAQ")], ignore_index=True)
