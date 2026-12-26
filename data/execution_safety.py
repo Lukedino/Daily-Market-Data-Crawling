@@ -153,6 +153,10 @@ def _metric_market(value):
     return value if isinstance(value, str) and value in {"us", "crypto"} else None
 
 
+def _metric_failed_market(value):
+    return value if isinstance(value, str) and value in {"us", "crypto", "kr"} else None
+
+
 _CRYPTO_TICKER = re.compile(r"[A-Z0-9]{1,20}-USDT?")
 _MAX_PUBLIC_TICKERS = 40
 
@@ -186,6 +190,7 @@ _PUBLIC_METRICS = (
     ("kr_rows_dropped", _metric_count),
     ("kr_final_rows", _metric_count),
     # 가격 기준 대조(2026-11-09 crypto price_basis_mismatch 진단). 종목명은 크립토만.
+    ("failed_market", _metric_failed_market),
     ("basis_market", _metric_market),
     ("basis_compared", _metric_count),
     ("basis_mismatched", _metric_count),

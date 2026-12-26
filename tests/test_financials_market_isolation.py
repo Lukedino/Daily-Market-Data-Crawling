@@ -67,6 +67,7 @@ def test_us_and_kr_failures_raise_the_first_and_log_each(collectors, caplog):
     assert [c[0] for c in calls] == ["us", "crypto", "kr"]
     records = _failed_records(caplog)
     assert [r.failure_code for r in records] == ["us_down", "kr_down"]
+    assert [r.public_metrics for r in records] == [{"failed_market": "us"}, {"failed_market": "kr"}]
 
 
 def test_all_markets_succeed(collectors, caplog):

@@ -948,7 +948,8 @@ def run_financials_update(args):
             if code is None and len(error.args) == 1:
                 code = error.args[0]
             logger.error("market_failed",
-                         extra={"failure_code": code if isinstance(code, str) else None})
+                         extra={"failure_code": code if isinstance(code, str) else None,
+                                "public_metrics": {"failed_market": market}})
             failures.append(error)
     if failures:
         raise failures[0]
