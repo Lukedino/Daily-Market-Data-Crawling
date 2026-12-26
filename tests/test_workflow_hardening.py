@@ -149,7 +149,8 @@ def test_kr_daily_dry_run_flag_is_only_added_for_literal_true(step, mode, dry_ru
     ("recent", "", "false", "0", ["--mode", "kr-filings-recent", "--upload-drive"]),
     ("recent", "", "", "0", ["--mode", "kr-filings-recent", "--upload-drive", "--plan"]),   # 모르는 값은 읽기 전용
     ("backfill", "", "true", "0", None), ("backfill", "2019; id", "true", "0", None),
-    ("$(id)", "2019", "true", "0", None), ("recent", "", "true", "1; id", None),
+    ("$(id)", "2019", "true", "0", None), ("backfill", "2019", "true", "1; id", None),
+    ("recent", "x", "false", "x", ["--mode", "kr-filings-recent", "--upload-drive"]),   # 쓰지 않는 입력은 보지 않는다
 ])
 def test_kr_filings_input_handling(mode, year, read_only, sample, expected):
     script = _run_script(WORKFLOW_DIR / "kr-filings.yml", "KR Filings")

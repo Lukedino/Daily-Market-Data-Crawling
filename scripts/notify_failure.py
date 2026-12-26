@@ -53,7 +53,7 @@ JOBS: dict[str, dict[str, str]] = {
         "title": "KR 접수 기록 수집 실패",
         "target": "정기보고서 접수 기록",
         "impact": "시세·재무 수집과는 무관 · 접수 기록만 멈춤, 다음 실행이 마지막 완료 지점부터 이어 받음",
-        "action": "로그의 <code>code=</code> 값으로 원인 확인. 이틀 넘게 반복되면 KR Filings 를 연도 지정으로 실행",
+        "action": "로그의 <code>code=</code> 값으로 원인 확인. <code>kr_filings_vanished</code>(하루치가 모두 사라짐)·<code>kr_filings_backfill_required</code> 이면 KR Filings 를 backfill 로 그 연도에 다시 실행",
     },
     "sector-meta": {
         "title": "섹터 태그 수집 실패",

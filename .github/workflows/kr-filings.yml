@@ -61,10 +61,11 @@ jobs:
         # 입력은 run: 에 직접 보간하지 않고 env 로 받아 형식을 확인한 뒤 배열 인자로 넘긴다.
         run: |
           set -euo pipefail
-          [[ "$SAMPLE" =~ ^[0-9]{1,2}$ ]] || { echo "invalid sample"; exit 1; }
+          # 그 모드가 쓰는 입력만 본다. 값의 범위는 main.py 가 마지막으로 확인한다.
           case "$MODE" in
             backfill)
               [[ "$YEAR" =~ ^20[0-9]{2}$ ]] || { echo "invalid year"; exit 1; }
+              [[ "$SAMPLE" =~ ^[0-9]{1,2}$ ]] || { echo "invalid sample"; exit 1; }
               ARGS=(--mode kr-filings-backfill --upload-drive --year "$YEAR" --sample "$SAMPLE")
               ;;
             recent) ARGS=(--mode kr-filings-recent --upload-drive) ;;
@@ -97,5 +98,5 @@ jobs:
             :
           else
             MSG="🔴 [Daily-Market] KR 접수 기록 수집 실패 · 실행 로그: ${RUN_URL}"
-            curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${MSG}" --data-urlencode "disable_web_page_preview=true" > /dev/null
+            curl --silent --fail -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${MSG}" --data-urlencode "disable_web_page_preview=true" > /dev/null 2>&1 || { echo "텔레그램 실패 알림 전송 실패"; exit 1; }
           fi
