@@ -918,26 +918,40 @@ def run_financials_update(args):
 
     from data import financials_collector
     markets = ["us", "crypto", "kr"] if args.market == "all" else [args.market]
+    failures = []
     for market in markets:
-        if market == "us":
-            logger.info("[FinancialsUpdate] US 재무 데이터 수집 시작")
-            if not args.dry_run:
-                financials_collector.collect_us_financials(upload=args.upload_drive)
-            else:
-                logger.info("[DryRun] US financials update 시뮬레이션")
-        elif market == "crypto":
-            logger.info("[FinancialsUpdate] Crypto 시장 데이터 수집 시작")
-            if not args.dry_run:
-                financials_collector.collect_crypto_ratios(upload=args.upload_drive)
-            else:
-                logger.info("[DryRun] crypto financials update 시뮬레이션")
-        elif market == "kr":
-            logger.info("[FinancialsUpdate] KR 재무 데이터 수집 시작")
-            if not args.dry_run:
-                from data import kr_financials_collector
-                kr_financials_collector.collect_kr_financials(upload=args.upload_drive)
-            else:
-                logger.info("[DryRun] KR financials update 시뮬레이션")
+        # 한 시장의 실패가 뒤 시장의 수집까지 막지 않는다 — 월 1회 실행이라 한 시장의
+        # 장애가 나머지 시장의 한 달치까지 잃게 한다. 실패는 모아 두었다가 루프가 끝난
+        # 뒤 첫 건을 그대로 올려 잡을 실패시킨다(run_ohlc_update 와 같은 방식).
+        try:
+            if market == "us":
+                logger.info("[FinancialsUpdate] US 재무 데이터 수집 시작")
+                if not args.dry_run:
+                    financials_collector.collect_us_financials(upload=args.upload_drive)
+                else:
+                    logger.info("[DryRun] US financials update 시뮬레이션")
+            elif market == "crypto":
+                logger.info("[FinancialsUpdate] Crypto 시장 데이터 수집 시작")
+                if not args.dry_run:
+                    financials_collector.collect_crypto_ratios(upload=args.upload_drive)
+                else:
+                    logger.info("[DryRun] crypto financials update 시뮬레이션")
+            elif market == "kr":
+                logger.info("[FinancialsUpdate] KR 재무 데이터 수집 시작")
+                if not args.dry_run:
+                    from data import kr_financials_collector
+                    kr_financials_collector.collect_kr_financials(upload=args.upload_drive)
+                else:
+                    logger.info("[DryRun] KR financials update 시뮬레이션")
+        except Exception as error:
+            code = getattr(error, "code", None)
+            if code is None and len(error.args) == 1:
+                code = error.args[0]
+            logger.error("market_failed",
+                         extra={"failure_code": code if isinstance(code, str) else None})
+            failures.append(error)
+    if failures:
+        raise failures[0]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
