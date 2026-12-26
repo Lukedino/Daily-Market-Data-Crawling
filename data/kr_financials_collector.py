@@ -260,9 +260,11 @@ def _load_verified_universe(top_n, snap, *, upload, uploader=None):
         populated = [f for f in frames if not f.empty]
         universe = build_universe(pd.concat(populated, ignore_index=True), top_n) if populated else pd.DataFrame()
         source_date = universe.attrs.get("source_date")
-        # 전년도 기준만 있는 연초는 오래된 Stocks의 허용 정책을 새로 추정하지 않는다.
-        if (universe.empty or source_date is None or source_date.year != snap.year
-                or source_date > snap):
+        if universe.empty or source_date is None or source_date > snap:
+            raise ValueError()
+        # 전년도 기준본은 그 뒤 실행일까지 거래일이 없을 때만 최신 세션이다(1월 1일 정기 실행).
+        # 그 밖의 연초는 오래된 Stocks의 허용 정책을 새로 추정하지 않는다.
+        if source_date.year != snap.year and krx_calendar.trading_days(source_date + timedelta(days=1), snap):
             raise ValueError()
         # 마지막 저장일이 야후 폴백일(Marcap 결측)이면 기준본은 그 세션을 증명하지 못한다(DM-11).
         # 같은 원천의 그날 이후 스냅숏만 증명할 수 있으므로 그보다 오래된 스냅숏은 거절하고,

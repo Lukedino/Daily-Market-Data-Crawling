@@ -319,6 +319,32 @@ def test_closed_day_snapshot_keeps_baseline_of_latest_session(monkeypatch):
     assert universe.attrs["source_date"] == date(2026, 10, 30)
 
 
+def new_year_kr(monkeypatch, last, observed, snapshot):
+    from data import kr_collector, kr_db
+    setup_kr(monkeypatch, marcap(last), states={2026: "ok", 2027: "absent"}, observed=observed)
+    monkeypatch.setattr(kr_db, "load_year", lambda y, strict=False: marcap(last) if y == 2026 else marcap().iloc[:0])
+    monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: snapshot)
+
+
+@pytest.mark.parametrize("observed", [date(2027, 1, 1), date(2026, 12, 30)])
+def test_new_year_day_uses_last_session_of_previous_year(monkeypatch, observed):
+    # 1월 1일 정기 실행 — 새해 거래일이 아직 없어 12-30 이 최신 세션이다(12-31 연말 휴장).
+    live = closed_day_snapshot(observed) if observed.year == 2027 else marcap(observed)
+    new_year_kr(monkeypatch, date(2026, 12, 30), observed, live)
+    universe = kr._load_verified_universe(1000, date(2027, 1, 1), upload=False)
+    assert universe.attrs["source_date"] == date(2026, 12, 30)
+
+
+@pytest.mark.parametrize("last,snap", [
+    (date(2026, 12, 29), date(2027, 1, 1)),   # 12-30 세션을 놓친 기준본
+    (date(2026, 12, 30), date(2027, 1, 4)),   # 새해 첫 거래일이 이미 있다
+])
+def test_previous_year_baseline_is_rejected_when_a_session_is_missing(monkeypatch, last, snap):
+    new_year_kr(monkeypatch, last, snap, closed_day_snapshot(snap))
+    with pytest.raises(db.FinancialsStateError, match="universe_unverified"):
+        kr._load_verified_universe(1000, snap, upload=False)
+
+
 def test_closed_day_snapshot_does_not_excuse_missed_session(monkeypatch):
     # 기준본이 수요일에 멈춰 있으면 목·금 세션을 놓친 것이다 — 낡은 기준본으로 고르지 않는다.
     from data import kr_collector

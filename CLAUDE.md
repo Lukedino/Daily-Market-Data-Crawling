@@ -81,6 +81,8 @@ Drive 를 쓰는 8개 워크플로는 Drive 연도 파일과 `_meta`를 공유�
 로컬 CLI·유지보수 스크립트·다른 저장소의 Drive 쓰기는 별도로 실행 시간을 조율해야 한다.
 사양: [GitHub workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
+> **월간 재무의 시장별 격리(2026-12-26)**: `market=all` 은 us·crypto·kr 을 각각 시도하고, 하나라도 실패하면 끝난 뒤 첫 실패로 잡을 실패시킨다. 나머지 실패는 로그의 `market_failed code=` 줄에 남는다. 재실행은 실패한 시장만 고른다. KR 은 1월 1일처럼 새해 거래일이 아직 없으면 전년도 마지막 세션을 최신으로 본다.
+>
 > **실패 알림**: 예약 실행 4개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`)는 실패 시
 > 텔레그램으로 알린다. **성공하면 아무 메시지도 오지 않는다 — 조용한 게 정상이다.**
 > 수동 전용(`*-backfill`, `ohlc-new-ticker-backfill`)은 사람이 보고 있으므로 알림이 없다.
