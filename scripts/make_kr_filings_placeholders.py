@@ -23,6 +23,7 @@ from data import kr_filings  # noqa: E402
 
 def write(directory: Path, years) -> list[Path]:
     directory.mkdir(parents=True, exist_ok=True)
+    years = list(dict.fromkeys(years))
     paths = [directory / kr_filings.filename(year) for year in years]
     existing = [path.name for path in paths if os.path.lexists(path)]      # 끊어진 링크도 있는 것으로 본다
     if existing:

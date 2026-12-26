@@ -1026,7 +1026,7 @@ def main():
             "kr-index-daily: KR 지수(KOSPI·KOSDAQ) 일봉 증분 / "
             "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01) / "
             "kr-filings-backfill: 한국 정기보고서 접수 기록, 접수 연도 하나 (--year) / "
-            "kr-filings-recent: 한국 정기보고서 접수 기록, 마지막 완료 지점부터 오늘까지"
+            "kr-filings-recent: 한국 정기보고서 접수 기록, 마지막 완료 지점부터 어제까지"
         ),
     )
 

@@ -201,7 +201,8 @@ class DartClient:
             if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
                 continue
             if payload["status"] == "013":
-                if payload.get("list") or payload.get("total_count") not in (None, 0, "0"):
+                if payload.get("list") or any(payload.get(name) not in (None, 0, "0")
+                                              for name in ("total_count", "total_page")):
                     raise WindowError("kr_filings_response_invalid")
                 return None
             if self._check_status(payload["status"]):
@@ -331,7 +332,8 @@ def fetch_window(client, start: date, end: date, *, today: date, corp_code: Opti
     """[start, end] 의 접수 기록 {접수번호: 행}. 원천이 알려 준 건수와 다르면 처음부터 다시 받는다.
 
     아직 바뀔 수 있는 구간이 여러 쪽이면, 잇달아 두 번 읽은 접수번호 집합이 같아야 받아들인다. 쪽을 넘기는
-    사이 한 건이 빠지고 한 건이 붙으면 건수는 그대로인 채 엉뚱한 번호가 사라지기 때문이다.
+    사이 한 건이 빠지고 한 건이 붙으면 건수는 그대로인 채 엉뚱한 번호가 사라지기 때문이다. 0건도 잇달아 두 번
+    확인한다.
     """
     recheck, previous = end >= today - timedelta(days=VOLATILE_DAYS), None
     for attempt in range(WINDOW_ATTEMPTS):
@@ -340,7 +342,7 @@ def fetch_window(client, start: date, end: date, *, today: date, corp_code: Opti
         rows = _read_window(client, start, end, corp_code)
         if rows is None:
             previous = None
-        elif not recheck or rows.keys() == previous or (previous is None and len(rows) <= PAGE_SIZE):
+        elif rows.keys() == previous or rows and (not recheck or previous is None and len(rows) <= PAGE_SIZE):
             return rows
         else:
             previous = rows.keys()
@@ -520,11 +522,8 @@ def merge_window(state: YearFile, start: date, end: date, fetched: dict, corps: 
     state.rows.update(changes)
 
 
-def mark_through(state: YearFile, start: date, end: date, today: date) -> None:
-    """완료 지점을 옮긴다. 아직 끝나지 않은 오늘은 넣지 않고, 앞이 비면 옮기지 않는다."""
-    end = min(end, today - timedelta(days=1))
-    if end < start:
-        return
+def mark_through(state: YearFile, start: date, end: date) -> None:
+    """완료 지점을 옮긴다. 앞이 비면 옮기지 않는다."""
     name = f"{start:%Y-%m}"
     entry = state.months.get(name)
     if entry is None and start.day != 1 or entry and start > entry["through"] + timedelta(days=1):
@@ -596,7 +595,7 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
             if any(key in rows for rows in others for key in fetched):
                 raise KrFilingsError("kr_filings_conflict")
             merge_window(states[start.year], start, end, fetched, corps, now)
-            if not fetched and not recent and month_end(start) < today:
+            if not fetched and not recent and end == month_end(start):
                 raise WindowError("kr_filings_month_empty")     # 끝난 달이 통째로 0건이면 원천 이상으로 본다
         except KrFilingsError as error:
             failure = failure or error
@@ -607,12 +606,11 @@ def _run(windows, states, store, client, *, now, today, plan, recent, sample=0) 
                 break
             continue
         done.append((start, end))
+        if fetched or recent:       # 과거분에서 이번 달이 아직 0건이면 자료 없이 완료 지점만 앞서게 하지 않는다
+            mark_through(states[start.year], start, end)
         collected.update(fetched)
         logger.info("kr_filings_window_matched", extra={"public_metrics": {
             "filings_from": start.isoformat(), "filings_to": end.isoformat(), "filings_rows": len(fetched)}})
-
-    for start, end in done:
-        mark_through(states[start.year], start, end, today)
 
     saved, reports = [], {}
     for year, state in sorted(states.items()):
@@ -711,11 +709,11 @@ def run_backfill(year: int, *, upload: bool, plan: bool = False, sample: int = 0
     with tempfile.TemporaryDirectory(prefix="kr-filings-") as workspace:
         store = _open_store(upload, uploader, workspace, today)
         state = store.load(year)
-        windows = _split(date(year, 1, 1), min(date(year, 12, 31), today), daily=False)
+        windows = _split(date(year, 1, 1), min(date(year, 12, 31), today - timedelta(days=1)), daily=False)
         pending = [window for window in windows
                    if state.months.get(f"{window[0]:%Y-%m}", {}).get("through") != month_end(window[0])]
         # 읽기 전용은 전체를 본다. 남은 것이 아직 안 끝난 이번 달뿐이면 이어받기가 아니라 재확인이다.
-        if not plan and any(month_end(start) < today for start, _ in pending):
+        if not plan and any(end == month_end(start) for start, end in pending):
             windows = pending
         return _run(windows, {year: state}, store, _prepare(client, budget), now=now, today=today,
                     plan=plan, recent=False, sample=sample)
@@ -723,10 +721,10 @@ def run_backfill(year: int, *, upload: bool, plan: bool = False, sample: int = 0
 
 def run_recent(*, upload: bool, overlap: int = OVERLAP_DAYS, plan: bool = False, budget: int = DEFAULT_BUDGET,
                client=None, uploader=None, now: Optional[datetime] = None) -> dict:
-    """마지막 완료 지점에서 overlap 일 앞부터 오늘(KST)까지 하루씩. 며칠 멈췄어도 비지 않는다.
+    """마지막 완료 지점에서 overlap 일 앞부터 어제(KST)까지 하루씩. 며칠 멈췄어도 비지 않는다.
 
-    전년도와 올해에서 완료 지점 앞의 달이 모두 끝나 있어야 한다. 올해 파일이 아직 없으면 전년도 몫까지
-    저장한 뒤 실패한다.
+    오늘 목록은 계속 바뀌므로 받지 않는다. 어제가 든 해와 그 앞 해에서 완료 지점 앞의 달이 모두 끝나 있어야
+    한다. 새해 파일이 아직 없으면 앞 해 몫까지 저장한 뒤 실패한다.
     """
     now = now or _now()
     today = now.astimezone(_KST).date()
@@ -734,9 +732,10 @@ def run_recent(*, upload: bool, overlap: int = OVERLAP_DAYS, plan: bool = False,
         raise KrFilingsError("kr_filings_arguments_invalid")
     with tempfile.TemporaryDirectory(prefix="kr-filings-") as workspace:
         store = _open_store(upload, uploader, workspace, today)
-        states, absent = {today.year - 1: store.load(today.year - 1)}, None
+        last = today - timedelta(days=1)
+        states, absent = {last.year - 1: store.load(last.year - 1)}, None
         try:
-            states[today.year] = store.load(today.year)
+            states[last.year] = store.load(last.year)
         except KrFilingsError as error:
             if error.code != "kr_filings_slot_absent":
                 raise
@@ -744,15 +743,13 @@ def run_recent(*, upload: bool, overlap: int = OVERLAP_DAYS, plan: bool = False,
         through = max(filter(None, (state.through() for state in states.values())), default=None)
         if through is None:
             raise KrFilingsError("kr_filings_backfill_required")
-        if absent is None and states[today.year].rows.keys() & states[today.year - 1].rows.keys():
+        if absent is None and states[last.year].rows.keys() & states[last.year - 1].rows.keys():
             raise KrFilingsError("kr_filings_conflict")
         _require_finished_months(states, through)
         start = max(through - timedelta(days=overlap - 1), date(FIRST_YEAR, 1, 1))
         if (today - start).days > MAX_RECENT_SPAN_DAYS:
             raise KrFilingsError("kr_filings_backfill_required")
-        windows = [window for window in _split(start, today, daily=True) if window[0].year in states]
-        if absent and not windows:
-            raise absent
+        windows = [window for window in _split(start, last, daily=True) if window[0].year in states]
         result = _run(windows, states, store, _prepare(client, budget),
                       now=now, today=today, plan=plan, recent=True)
         if absent:

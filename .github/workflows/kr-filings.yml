@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'backfill: 접수 연도 하나 / recent: 마지막 완료 지점부터 오늘까지'
+        description: 'backfill: 접수 연도 하나 / recent: 마지막 완료 지점부터 어제까지'
         type: choice
         options: [backfill, recent]
         default: backfill

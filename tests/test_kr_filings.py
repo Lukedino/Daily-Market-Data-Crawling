@@ -394,6 +394,7 @@ def test_contradictory_answers_are_refused():
     for answer, code in [
             ({**one, "status": "013"}, "kr_filings_response_invalid"),
             ({"status": "013", "total_count": 1}, "kr_filings_response_invalid"),
+            ({"status": "013", "total_page": 1}, "kr_filings_response_invalid"),
             ({**one, "total_page": 0}, "kr_filings_response_invalid"),
             ({**one, "list": [filing(1, day), filing(1, day, DELISTED)]}, "kr_filings_incomplete"),
             ({**one, "total_count": 2}, "kr_filings_incomplete"),
@@ -495,9 +496,12 @@ def test_closed_month_with_nothing_is_a_failure_and_not_done(drive):
     fails("kr_filings_month_empty", backfill, Dart(), Drive(drive.root.parent / "blank", (2020,)))
 
 
-def test_month_in_progress_may_still_be_empty(drive):
+def test_empty_month_in_progress_passes_but_never_moves_the_point(drive):
     backfill(Dart([filing(1, date(2021, month, 10)) for month in range(1, 6)]), drive, 2021)
-    assert _through(drive) == date(2021, 6, 9)
+    assert _through(drive) == date(2021, 5, 31)
+    blank = Drive(drive.root.parent / "blank", (2021,))
+    now = datetime(2021, 1, 5, 3, tzinfo=timezone.utc)
+    assert backfill(Dart(), blank, 2021, now=now)["saved"] == [] and _through(blank) is None
 
 
 @pytest.mark.parametrize("day", [1, 2])
@@ -533,6 +537,43 @@ def ready(dart, drive, *, skip=None):
     dart.hook = None
 
 
+def test_today_is_never_asked(drive):
+    """오늘 목록은 계속 바뀐다. 접수일 다음 날부터 받는다."""
+    dart = Dart(daily_filings(date(2021, 1, 1), date(2021, 6, 12)))
+    ready(dart, drive)
+    assert max(p["end_de"] for p in dart.lists) == "20210609" and "20210610000001" not in drive.rows(2021)
+    dart.lists.clear()
+    recent(dart, drive, now=NOW + timedelta(days=1))
+    assert dart.lists[-1]["end_de"] == "20210610" and _through(drive) == date(2021, 6, 10)
+
+
+def test_new_year_day_does_not_need_the_new_slot(tmp_path):
+    """1월 1일에 받을 것은 12월 31일까지다 — 올해 파일이 없어도 정상으로 끝난다."""
+    drive = Drive(tmp_path / "drive", (2019, 2020))
+    dart = Dart(daily_filings(date(2019, 1, 1), date(2021, 1, 1)))
+    backfill(dart, drive, 2019)
+    backfill(dart, drive, 2020, now=datetime(2020, 12, 30, 3, tzinfo=timezone.utc))
+    recent(dart, drive, now=datetime(2021, 1, 1, 3, tzinfo=timezone.utc))
+    assert _through(drive, 2020) == date(2020, 12, 31)
+
+
+def test_empty_day_is_asked_twice(drive):
+    dart, blanked = Dart(daily_filings(date(2021, 1, 1), date(2021, 6, 12))), []
+    ready(dart, drive)
+
+    def blank_once(params, _call):
+        if params["bgn_de"] == "20210610" and not blanked:
+            blanked.append(1)
+            return {"status": "013"}
+    dart.hook = blank_once
+    recent(dart, drive, now=NOW + timedelta(days=1))
+    assert "20210610000001" in drive.rows(2021)
+    dart.filings = [f for f in dart.filings if f["rcept_dt"] != "20210611"]
+    dart.lists.clear()
+    recent(dart, drive, now=NOW + timedelta(days=2))
+    assert sum(p["bgn_de"] == "20210611" for p in dart.lists) == 2 and _through(drive) == date(2021, 6, 11)
+
+
 def test_recent_needs_a_backfill_first(drive):
     fails("kr_filings_backfill_required", recent, Dart(), drive, now=NOW)
 
@@ -543,8 +584,8 @@ def test_recent_continues_from_the_last_completed_day_after_a_long_stop(drive):
     assert _through(drive) == date(2021, 6, 9)       # 오늘(06-10)은 아직 끝나지 않았다
     dart.lists.clear()
     recent(dart, drive, now=NOW + timedelta(days=30), overlap=3)
-    assert dart.lists[0]["bgn_de"] == "20210607" and dart.lists[-1]["end_de"] == "20210710"
-    assert len(drive.rows(2021)) == 191 and _through(drive) == date(2021, 7, 9)
+    assert dart.lists[0]["bgn_de"] == "20210607" and dart.lists[-1]["end_de"] == "20210709"
+    assert len(drive.rows(2021)) == 190 and _through(drive) == date(2021, 7, 9)
 
 
 def test_recent_too_far_behind_asks_for_a_backfill(drive):
@@ -601,7 +642,7 @@ def test_recent_finishes_the_old_year_before_asking_for_the_new_slot(tmp_path):
     assert _through(drive, 2020) == date(2020, 12, 31) and "20201231000001" in drive.rows(2020)
     maker.write(drive.root, [2021])
     recent(dart, drive, now=datetime(2021, 1, 3, 4, tzinfo=timezone.utc))
-    assert len(drive.rows(2021)) == 3
+    assert len(drive.rows(2021)) == 2
 
 
 def test_new_year_save_failure_keeps_the_old_year_and_the_rerun_continues(drive, monkeypatch):
@@ -614,7 +655,7 @@ def test_new_year_save_failure_keeps_the_old_year_and_the_rerun_continues(drive,
     assert _through(drive, 2020) == date(2020, 12, 31) and drive.rows(2021) == {}
     monkeypatch.setattr(drive, "upload", real)
     recent(dart, drive, now=now)
-    assert list(drive.rows(2021)) == ["20210101000001", "20210102000001", "20210103000001"]
+    assert list(drive.rows(2021)) == ["20210101000001", "20210102000001"]
     assert len(drive.rows(2020)) == 366
 
 
@@ -635,7 +676,7 @@ def test_new_year_crosses_into_the_empty_next_file(drive):
     assert _through(drive, 2020) == date(2020, 12, 30)
     recent(dart, drive, now=datetime(2021, 1, 3, 3, tzinfo=timezone.utc))
     assert _through(drive, 2020) == date(2020, 12, 31) and _through(drive) == date(2021, 1, 2)
-    assert [r["rcept_dt"].isoformat() for r in drive.rows(2021).values()] == ["2021-01-01", "2021-01-02", "2021-01-03"]
+    assert [r["rcept_dt"].isoformat() for r in drive.rows(2021).values()] == ["2021-01-01", "2021-01-02"]
 
 
 def test_one_number_in_two_years_stops(drive):
@@ -918,6 +959,12 @@ def test_placeholder_tool_leaves_nothing_behind_when_it_fails(tmp_path, monkeypa
     with pytest.raises(TypeError):
         maker.write(tmp_path, [2021, 2022])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_placeholder_tool_takes_an_iterator_and_repeated_years(tmp_path):
+    assert [p.name for p in maker.write(tmp_path, iter([2021, 2022, 2021]))] == [
+        "kr_filings_2021.parquet", "kr_filings_2022.parquet"]
+    assert len(list(tmp_path.iterdir())) == 2
 
 
 def test_placeholder_tool_sees_a_broken_link(tmp_path, monkeypatch):
