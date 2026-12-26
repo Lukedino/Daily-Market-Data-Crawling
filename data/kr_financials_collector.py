@@ -264,12 +264,13 @@ def _load_verified_universe(top_n, snap, *, upload, uploader=None):
             raise ValueError()
         # 전년도 기준본은 그 뒤 실행일까지 거래일이 없을 때만 최신 세션이다(1월 1일 정기 실행).
         # 그 밖의 연초는 오래된 Stocks의 허용 정책을 새로 추정하지 않는다.
-        if source_date.year != snap.year and krx_calendar.trading_days(source_date + timedelta(days=1), snap):
+        # 마지막 저장일로 본다 — 12-30 이 폴백일이어도 아래 DM-11 경로가 그날 스냅숏으로 고를 수 있다.
+        latest_known = universe.attrs["latest_known_date"]
+        if source_date.year != snap.year and krx_calendar.trading_days(latest_known + timedelta(days=1), snap):
             raise ValueError()
         # 마지막 저장일이 야후 폴백일(Marcap 결측)이면 기준본은 그 세션을 증명하지 못한다(DM-11).
         # 같은 원천의 그날 이후 스냅숏만 증명할 수 있으므로 그보다 오래된 스냅숏은 거절하고,
         # 아래 더 새로운 스냅숏 경로가 기준본 대신 그 스냅숏으로 고른다.
-        latest_known = universe.attrs["latest_known_date"]
         observed = read_krx_snapshot()
         observed_date = snapshot_source_date(observed)
         if observed_date < max(source_date, latest_known):

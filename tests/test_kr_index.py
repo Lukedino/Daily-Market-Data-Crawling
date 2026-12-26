@@ -296,6 +296,37 @@ def test_fallback_needs_minimum_overlap(db, overlap, ok):
             run()
 
 
+def test_unsettled_today_does_not_block_filling_a_settled_day(db):
+    """오늘 봉은 두 원천이 다를 수 있다(보조 원천은 장중 캐시). 확정된 날끼리만 견준다."""
+    _seed()
+    full, today = _fallback(), date(2024, 2, 20)
+
+    def intraday(*a):
+        frame = full(*a)
+        frame.loc[pd.Timestamp(today), ["Open", "High", "Low", "Close"]] *= 0.99
+        return frame
+    kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)), now_kst=_late(today),
+                       fallback=intraday)
+    after = _stored().set_index(["Ticker", "Date"])
+    for symbol in kr_index.TICKERS:
+        assert after.at[(symbol, today), "Close"] == _base(symbol) + today.toordinal() % 50   # 오늘 값은 주 원천
+        assert (symbol, NEW_DAY) in after.index
+
+
+def test_unsettled_today_does_not_count_as_overlap(db):
+    _seed()
+    full = _fallback()
+    keep = krx_calendar.trading_days(date(2024, 2, 1), date(2024, 2, 16))[-2:] + [NEW_DAY, date(2024, 2, 20)]
+
+    def short(*a):
+        frame = full(*a)
+        return frame[[stamp.date() in keep for stamp in frame.index]]
+    with pytest.raises(kr_index.KrIndexError) as error:
+        kr_index.run_daily(upload=False, fetcher=make_fetcher(skip=_both(NEW_DAY)),
+                           now_kst=_late(date(2024, 2, 20)), fallback=short)
+    assert error.value.code == "kr_index_incomplete"
+
+
 def test_one_differing_overlap_day_rejects_the_fallback(db):
     _seed()
     full = _fallback()
