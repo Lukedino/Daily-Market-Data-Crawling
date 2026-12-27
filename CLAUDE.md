@@ -89,7 +89,7 @@ Drive 를 쓰는 8개 워크플로는 Drive 연도 파일과 `_meta`를 공유�
 
 > **월간 재무의 시장별 격리(2026-12-26)**: `market=all` 은 us·crypto·kr 을 각각 시도하고, 하나라도 실패하면 끝난 뒤 첫 실패로 잡을 실패시킨다. 실패한 시장마다 로그에 `market_failed failed_market=` 한 줄이 남는다(등록된 코드면 `code=` 도). 재실행은 실패한 시장만 고른다. KR 은 1월 1일처럼 새해 거래일이 아직 없으면 전년도 마지막 세션을 최신으로 본다(새해 첫 거래일 당일은 23시 kr-daily 저장 뒤에야 통과한다).
 >
-> **실패 알림**: 예약 실행 4개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`)는 실패 시
+> **실패 알림**: 예약 실행 5개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`·`kr-filings` 최근분)는 실패 시
 > 텔레그램으로 알린다. **성공하면 아무 메시지도 오지 않는다 — 조용한 게 정상이다.**
 > 수동 전용(`*-backfill`, `ohlc-new-ticker-backfill`)은 사람이 보고 있으므로 알림이 없다.
 > 시크릿(`TELEGRAM_TOKEN`·`TELEGRAM_CHAT_ID`)이 없으면 알림만 건너뛰고 워크플로우는 실패로 끝난다.
