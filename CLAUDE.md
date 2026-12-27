@@ -70,7 +70,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 | `kr-daily.yml` | 외부 디스패처 → workflow_dispatch, 평일 UTC 14:00 (KST 23:00) | KR 일별 스냅샷 수집 + 자동 갭 보정 (2026-10-21 cron 16:30 KST 에서 이관 — FDR 당일 CSV 최종 갱신 ~22:30 KST 뒤, Mr.Market 크롤러 23:30 KST 앞) |
 | `kr-backfill.yml` | workflow_dispatch | KR 누락 구간 과거 수집 |
 | `kr-index-backfill.yml` | workflow_dispatch | KR 지수(KOSPI·KOSDAQ) 일봉 1회성 백필(기본 2024-01-01~) |
-| `kr-filings.yml` | workflow_dispatch (매일 예약은 주석으로 꺼 둠) | 한국 정기보고서 접수 기록. `kr_dart/` 만 쓰므로 별도 그룹 `daily-market-kr-filings-writer` ([사용법](docs/kr-dart-filings.md)) |
+| `kr-filings.yml` | 매일 UTC 22:40 (KST 07:40) 최근분 + workflow_dispatch(과거분) | 한국 정기보고서 접수 기록. `kr_dart/` 만 쓰므로 별도 그룹 `daily-market-kr-filings-writer` ([사용법](docs/kr-dart-filings.md)) |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 월~토 UTC 22:23 (KST 다음 날 07:23) | US/Crypto OHLC 일별 수집 |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 매일 UTC 00:41 (KST 09:41) | Crypto 전용 — 전일 확정 캔들 수집 |
 | `ohlc-backfill.yml` | workflow_dispatch | US/Crypto OHLC 과거 수집 |

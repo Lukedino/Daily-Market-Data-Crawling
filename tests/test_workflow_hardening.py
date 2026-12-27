@@ -159,11 +159,13 @@ def test_kr_filings_input_handling(mode, year, read_only, sample, expected):
     assert _args(done) == (["main.py", *expected] if expected else [])
 
 
-def test_kr_filings_is_manual_only_and_has_its_own_writer_line():
-    """예약은 주석으로만 있고, 시세 수집이 기다리는 줄에 서지 않는다."""
+def test_kr_filings_runs_daily_and_has_its_own_writer_line():
+    """매일 07:40 KST 한 번만 예약하고, 시세 수집이 기다리는 줄에 서지 않는다."""
     lines = (WORKFLOW_DIR / "kr-filings.yml").read_text(encoding="utf-8").splitlines()
     active = [line.strip() for line in lines if not line.strip().startswith("#")]
-    assert "workflow_dispatch:" in active and "schedule:" not in active
+    assert "workflow_dispatch:" in active and "schedule:" in active
+    crons = [line.split("#")[0].strip() for line in active if line.startswith("- cron:")]
+    assert crons == ["- cron: '40 22 * * *'"]
     assert "group: daily-market-kr-filings-writer" in active and "cancel-in-progress: false" in active
 
 
