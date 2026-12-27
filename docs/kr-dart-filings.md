@@ -89,7 +89,7 @@ DART 재무 API 는 늘 마지막 정정본을 주므로, 정정 전 값을 받�
    `kr_filings_response_invalid` 가 없으면 한 쪽 100건이라는 쪽수 가정이 실제와 맞는 것이다. `filings_unparsed_listed` 가 크면 이름 해석부터 고친다.
 3. 같은 연도를 `read_only=false` 로 돌리고, 한 번 더 돌려 `kr_filings_unchanged` 가 나오는지 본다.
 4. 나머지 연도를 하나씩 돌린다. 올해까지 끝낸다.
-5. `recent` 를 `read_only=false` 로 한 번 돌려 확인한 뒤, 워크플로의 `schedule` 세 줄 주석을 푼다(예약 실행은 늘 최근분·쓰기).
+5. `recent` 를 `read_only=false` 로 한 번 돌려 확인한 뒤, 워크플로의 `schedule` 을 켠다(2026-12-27 켬)(예약 실행은 늘 최근분·쓰기).
    외부 디스패처로 부른다면 `mode=recent`, `read_only=false` 를 넘긴다.
 6. 2031년 전에 `python scripts/make_kr_filings_placeholders.py --years 2031` 로 다음 슬롯을 만들어 올린다.
 
