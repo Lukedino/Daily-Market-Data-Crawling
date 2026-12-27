@@ -70,7 +70,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 | `kr-daily.yml` | 외부 디스패처 → workflow_dispatch, 평일 UTC 14:00 (KST 23:00) | KR 일별 스냅샷 수집 + 자동 갭 보정 (2026-10-21 cron 16:30 KST 에서 이관 — FDR 당일 CSV 최종 갱신 ~22:30 KST 뒤, Mr.Market 크롤러 23:30 KST 앞) |
 | `kr-backfill.yml` | workflow_dispatch | KR 누락 구간 과거 수집 |
 | `kr-index-backfill.yml` | workflow_dispatch | KR 지수(KOSPI·KOSDAQ) 일봉 1회성 백필(기본 2024-01-01~) |
-| `kr-filings.yml` | workflow_dispatch (매일 예약은 주석으로 꺼 둠) | 한국 정기보고서 접수 기록. `kr_dart/` 만 쓰므로 별도 그룹 `daily-market-kr-filings-writer` ([사용법](docs/kr-dart-filings.md)) |
+| `kr-filings.yml` | 매일 UTC 22:40 (KST 07:40) 최근분 + workflow_dispatch(과거분) | 한국 정기보고서 접수 기록. `kr_dart/` 만 쓰므로 별도 그룹 `daily-market-kr-filings-writer` ([사용법](docs/kr-dart-filings.md)) |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 월~토 UTC 22:23 (KST 다음 날 07:23) | US/Crypto OHLC 일별 수집 |
 | `ohlc-daily.yml` | 외부 디스패처 → workflow_dispatch, 매일 UTC 00:41 (KST 09:41) | Crypto 전용 — 전일 확정 캔들 수집 |
 | `ohlc-backfill.yml` | workflow_dispatch | US/Crypto OHLC 과거 수집 |
@@ -89,7 +89,7 @@ Drive 를 쓰는 8개 워크플로는 Drive 연도 파일과 `_meta`를 공유�
 
 > **월간 재무의 시장별 격리(2026-12-26)**: `market=all` 은 us·crypto·kr 을 각각 시도하고, 하나라도 실패하면 끝난 뒤 첫 실패로 잡을 실패시킨다. 실패한 시장마다 로그에 `market_failed failed_market=` 한 줄이 남는다(등록된 코드면 `code=` 도). 재실행은 실패한 시장만 고른다. KR 은 1월 1일처럼 새해 거래일이 아직 없으면 전년도 마지막 세션을 최신으로 본다(새해 첫 거래일 당일은 23시 kr-daily 저장 뒤에야 통과한다).
 >
-> **실패 알림**: 예약 실행 4개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`)는 실패 시
+> **실패 알림**: 예약 실행 5개(`kr-daily`·`ohlc-daily`·`financials-update`·`sector-meta`·`kr-filings` 최근분)는 실패 시
 > 텔레그램으로 알린다. **성공하면 아무 메시지도 오지 않는다 — 조용한 게 정상이다.**
 > 수동 전용(`*-backfill`, `ohlc-new-ticker-backfill`)은 사람이 보고 있으므로 알림이 없다.
 > 시크릿(`TELEGRAM_TOKEN`·`TELEGRAM_CHAT_ID`)이 없으면 알림만 건너뛰고 워크플로우는 실패로 끝난다.

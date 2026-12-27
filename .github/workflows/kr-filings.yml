@@ -1,11 +1,11 @@
 name: "KR Filings — 한국 정기보고서 접수 기록"
 
-# 지금은 수동 실행만 켜져 있다. 켜는 순서와 되돌리는 방법은 docs/kr-dart-filings.md.
-# 매일 예약을 켜려면(과거분이 모두 끝난 뒤) 아래 schedule 세 줄의 주석을 푼다 — 예약 실행은 늘 최근분·쓰기다.
+# 매일 최근분을 받아 저장한다. 예약 실행은 늘 최근분·쓰기다. GitHub 예약은 몇 시간 늦을 수 있지만 어제까지만 받으므로 괜찮다.
+# 끄려면 schedule 블록을 지운다. 되돌리는 방법은 docs/kr-dart-filings.md.
 on:
-  # schedule:
-  #   # 매일 UTC 22:40 (KST 07:40) — 전날 접수가 끝난 뒤
-  #   - cron: '40 22 * * *'
+  schedule:
+    # 매일 UTC 22:40 (KST 07:40) — 전날 접수가 끝난 뒤
+    - cron: '40 22 * * *'
   workflow_dispatch:
     inputs:
       mode:

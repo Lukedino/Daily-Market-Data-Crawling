@@ -159,12 +159,20 @@ def test_kr_filings_input_handling(mode, year, read_only, sample, expected):
     assert _args(done) == (["main.py", *expected] if expected else [])
 
 
-def test_kr_filings_is_manual_only_and_has_its_own_writer_line():
-    """예약은 주석으로만 있고, 시세 수집이 기다리는 줄에 서지 않는다."""
+def test_kr_filings_runs_daily_and_has_its_own_writer_line():
+    """매일 07:40 KST 한 번만 예약하고, 시세 수집이 기다리는 줄에 서지 않는다."""
     lines = (WORKFLOW_DIR / "kr-filings.yml").read_text(encoding="utf-8").splitlines()
     active = [line.strip() for line in lines if not line.strip().startswith("#")]
-    assert "workflow_dispatch:" in active and "schedule:" not in active
+    assert "workflow_dispatch:" in active and "schedule:" in active
+    crons = [line.split("#")[0].strip() for line in active if line.startswith("- cron:")]
+    assert crons == ["- cron: '40 22 * * *'"]
+    # 예약에는 입력이 없다. 그때 최근분·쓰기로 정해지지 않으면 과거분이 돌거나 저장 없이 조용히 끝난다.
+    env = {key: value.strip() for key, _, value in (line.partition(":") for line in active)}
+    assert env["MODE"] == "${{ inputs.mode || 'recent' }}"
+    assert env["READ_ONLY"] == "${{ github.event_name == 'schedule' && 'false' || inputs.read_only }}"
+    assert env["YEAR"] == "${{ inputs.year }}" and env["SAMPLE"] == "${{ inputs.sample || '0' }}"
     assert "group: daily-market-kr-filings-writer" in active and "cancel-in-progress: false" in active
+    assert "queue: max" in active  # 과거분을 여러 번 걸어 둔 사이 예약이 들어와도 기다리던 실행이 취소되지 않게
 
 
 def test_full_drive_oauth_issuance_script_is_gone():

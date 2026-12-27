@@ -162,8 +162,11 @@ def march(rows):
     ("분기보고서(2019.11)", "quarter", "2019-11", False, None),
     ("[기재정정]사업보고서 (2018.12)", "annual", "2018-12", True, "기재정정"),
     ("[첨부정정] 사업보고서 (2018.12)", "annual", "2018-12", True, "첨부정정"),
-    ("[첨부추가]반기보고서 (2018.06)", "half", "2018-06", True, "첨부추가"),
+    # 첨부추가는 원본으로 센다. 정정 머리말과 함께 있을 때만 정정으로 친다.
+    ("[첨부추가]반기보고서 (2018.06)", "half", "2018-06", False, "첨부추가"),
     ("[기재정정][첨부추가]사업보고서 (2018.12)", "annual", "2018-12", True, "기재정정,첨부추가"),
+    ("[첨부추가][기재정정]사업보고서 (2018.12)", "annual", "2018-12", True, "첨부추가,기재정정"),
+    ("[첨부추가][정정명령부과]사업보고서 (2018.12)", "annual", "2018-12", False, "첨부추가,정정명령부과"),
     # 감독원이 원래 보고서에 붙이는 표시는 다시 제출한 것이 아니다.
     ("[정정명령부과]사업보고서 (2018.12)", "annual", "2018-12", False, "정정명령부과"),
     ("[처음보는말]사업보고서 (2018.12)", "unknown", None, None, "처음보는말"),
@@ -207,6 +210,33 @@ def test_original_and_every_amendment_keep_their_own_numbers(drive):
     rows = march(drive.rows(2020)).values()
     assert [r["is_amendment"] for r in rows] == [False, True, True, True]
     assert {r["period_ym"] for r in rows} == {"2019-12"}
+
+
+def test_original_renamed_with_an_attachment_is_still_the_original(drive):
+    """원본에 첨부가 붙으면 같은 접수번호의 이름이 [첨부추가]로 바뀐다. 정정본에서 원본을 찾을 수 있어야 한다."""
+    dart = Dart([*one_a_month(), filing(2, date(2020, 3, 20), name="[기재정정]사업보고서 (2020.12)"),
+                 filing(3, date(2020, 3, 25), name="[첨부정정]사업보고서 (2020.12)")])
+    backfill(dart, drive)
+    dart.filings[2] = {**dart.filings[2], "report_nm": "[첨부추가]사업보고서 (2020.12)"}
+    sample = backfill(dart, drive, plan=True, sample=1)["sample"]
+    assert (sample["sample_amended"], sample["sample_with_original"]) == (1, 1)
+    backfill(dart, drive)
+    rows = march(drive.rows(2020))
+    assert [(r["is_amendment"], r["amend_kind"]) for r in rows.values()] == [
+        (False, "첨부추가"), (True, "기재정정"), (True, "첨부정정")]
+
+
+def test_rerun_corrects_rows_stored_with_the_old_rule(drive):
+    """예전 판정으로 저장된 행은 그 연도를 다시 돌리면 그 열만 고쳐진다."""
+    dart = Dart(one_a_month())
+    dart.filings[2]["report_nm"] = "[첨부추가]사업보고서 (2019.12)"
+    backfill(dart, drive)
+    path, right = drive.root / kf.filename(2020), drive.rows(2020)
+    state = kf.decode(path.read_bytes(), 2020)
+    state.rows["20200310000001"] = {**state.rows["20200310000001"], "is_amendment": True}
+    path.write_bytes(kf.encode(state))
+    assert backfill(dart, drive, now=NOW + timedelta(days=5))["reports"][2020]["filings_changed"] == 1
+    assert right["20200310000001"]["is_amendment"] is False and drive.rows(2020) == right
 
 
 def test_same_input_writes_nothing(drive):
