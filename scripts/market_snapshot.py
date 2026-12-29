@@ -37,9 +37,10 @@ TREND_WINDOW = 200
 TREND_SLOPE_BARS = 20
 TREND_PERIOD = "2y"
 TREND_MAX_SPAN_DAYS = 330  # 최근 200봉이 이보다 길게 퍼져 있으면 봉이 빠진 자료다(주식 200봉 ≈ 290일)
+TREND_MAX_SPAN_DAYS_CRYPTO = 210  # 크립토는 쉬는 날이 없어 200봉 = 199일
 TREND_MAX_STREAK = 999
-# 키 → 그 날짜의 봉이 완성되는 시각(그날 00:00 UTC 부터의 시간). 미국 정규장 마감은 늦어도 21:00 UTC, 한국 15:30 KST, 크립토는 UTC 자정
-TREND_COMPLETE_HOURS = {"SPX": 21, "COMP": 21, "KOSPI": 7, "KOSDAQ": 7, "BTC": 24, "ETH": 24, "US10Y": 21, "DXY": 21}
+# 키 → 그 날짜의 봉이 완성되는 시각(그날 00:00 UTC 부터의 시간). 미국 정규장 마감은 늦어도 21:00 UTC, 한국 15:30 KST, 크립토는 UTC 자정, 달러지수는 뉴욕 17시(겨울 22:00 UTC)
+TREND_COMPLETE_HOURS = {"SPX": 21, "COMP": 21, "KOSPI": 7, "KOSDAQ": 7, "BTC": 24, "ETH": 24, "US10Y": 21, "DXY": 22}
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,8 @@ def trend_from_closes(key: str, rows: Closes, now: datetime) -> dict | None:
 
     streak = 지금 쪽(위/아래)에 연속으로 머문 봉 수, priorStreak = 그 직전 반대쪽 연속 봉 수(모르면 0). 종가가 같으면 위로 본다."""
     clean = completed_closes(key, rows, now)
-    if len(clean) < TREND_WINDOW + TREND_SLOPE_BARS or (clean[-1][0] - clean[-TREND_WINDOW][0]).days > TREND_MAX_SPAN_DAYS:
+    max_span = TREND_MAX_SPAN_DAYS_CRYPTO if key in ("BTC", "ETH") else TREND_MAX_SPAN_DAYS
+    if len(clean) < TREND_WINDOW + TREND_SLOPE_BARS or (clean[-1][0] - clean[-TREND_WINDOW][0]).days > max_span:
         return None
     closes = [c for _, c in clean]
     averages = [math.fsum(closes[i - TREND_WINDOW + 1:i + 1]) / TREND_WINDOW for i in range(TREND_WINDOW - 1, len(closes))]

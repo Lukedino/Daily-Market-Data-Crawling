@@ -363,3 +363,15 @@ def test_snapshot_trends_are_isolated_and_use_kr_fallback():
     broken = ms.build_snapshot(closes, lambda: {}, TNOW, fetch_history=boom)
     assert broken["trends"] == []
     assert broken["instruments"] == snap["instruments"]
+
+
+def test_trend_crypto_rejects_missing_days():
+    rows = series([100] * 260)
+    gappy = [r for i, r in enumerate(rows) if i < 200 or i % 2]
+    assert ms.trend_from_closes("BTC", rows, TNOW) is not None
+    assert ms.trend_from_closes("BTC", gappy, TNOW) is None
+    assert ms.trend_from_closes("SPX", gappy, TNOW) is not None
+
+
+def test_dollar_index_bar_completes_at_22_utc():
+    assert ms.TREND_COMPLETE_HOURS["DXY"] == 22
