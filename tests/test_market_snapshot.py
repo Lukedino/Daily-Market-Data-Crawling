@@ -287,3 +287,79 @@ def test_requirements_are_pinned_and_ascii():
     lines = [l for l in raw.decode().splitlines() if l and not l.startswith("#")]
     assert lines and all(re.match(r"^[A-Za-z0-9_.-]+==[0-9][0-9A-Za-z.]*$", l) for l in lines), lines
     assert not any(l.split("==")[0].lower().startswith(("google", "gspread", "pydrive")) for l in lines)
+
+
+# ── 200일선 신호등(2026-12-29) ─────────────────────────────────────────────
+
+TNOW = datetime(2026, 12, 28, 21, 16, 0, tzinfo=timezone.utc)
+
+
+def series(closes, end=date(2026, 12, 28), step=1):
+    from datetime import timedelta
+    return [(end - timedelta(days=step * (len(closes) - 1 - i)), float(c)) for i, c in enumerate(closes)]
+
+
+def test_trend_counts_days_since_recovery():
+    got = ms.trend_from_closes("SPX", series([100] * 300 + [90] * 10 + [120, 121]), TNOW)
+    assert got["sessionDate"] == "2026-12-28"
+    assert (got["above"], got["streak"], got["priorStreak"], got["rising"]) == (True, 2, 10, False)
+    average = (100 * 188 + 90 * 10 + 120 + 121) / 200
+    assert got["distPct"] == round((121 / average - 1) * 100, 2)
+
+
+def test_trend_below_and_unknown_prior():
+    got = ms.trend_from_closes("SPX", series([500 - i for i in range(260)]), TNOW)
+    assert (got["above"], got["streak"], got["priorStreak"], got["rising"]) == (False, 61, 0, False)
+    assert got["distPct"] < 0
+
+
+def test_trend_equal_close_counts_as_above():
+    assert ms.trend_from_closes("SPX", series([100] * 230), TNOW)["above"] is True
+
+
+@pytest.mark.parametrize("key,now,last", [
+    ("SPX", datetime(2026, 12, 28, 20, 59, tzinfo=timezone.utc), "2026-12-27"),
+    ("SPX", datetime(2026, 12, 28, 21, 0, tzinfo=timezone.utc), "2026-12-28"),
+    ("KOSPI", datetime(2026, 12, 28, 6, 59, tzinfo=timezone.utc), "2026-12-27"),
+    ("KOSPI", datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc), "2026-12-28"),
+    ("BTC", datetime(2026, 12, 28, 23, 59, tzinfo=timezone.utc), "2026-12-27"),
+    ("BTC", datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc), "2026-12-28"),
+])
+def test_trend_uses_completed_bars_only(key, now, last):
+    assert ms.trend_from_closes(key, series([100] * 260), now)["sessionDate"] == last
+
+
+def test_trend_needs_enough_dense_bars():
+    assert ms.trend_from_closes("SPX", series([100] * 219), TNOW) is None
+    assert ms.trend_from_closes("SPX", series([100] * 220), TNOW) is not None
+    assert ms.trend_from_closes("SPX", series([100] * 260, step=2), TNOW) is None
+    assert ms.trend_from_closes("SPX", [], TNOW) is None
+
+
+def test_snapshot_trends_are_isolated_and_use_kr_fallback():
+    def closes(symbols):
+        return {s: [(date(2026, 12, 24), 10.0), (date(2026, 12, 28), 11.0)] for s in symbols}
+
+    asked = []
+
+    def history(symbols):
+        asked.extend(symbols)
+        out = {s: series([100] * 260) for s in symbols}
+        out["^KS11"] = out["^KS11"][:-1] + [(date(2026, 12, 29), 55.0)]  # 28일 봉이 비고 장중 봉만 있는 날
+        del out["ETH-USD"]
+        return out
+
+    fallback = lambda symbols: {"^KS11": series([100, 101], end=date(2026, 12, 28))}
+    snap = ms.build_snapshot(closes, lambda: {}, TNOW, fetch_kr_fallback=fallback, fetch_history=history)
+    assert asked == ["^GSPC", "^IXIC", "^TNX", "DX-Y.NYB", "^KS11", "^KQ11", "BTC-USD", "ETH-USD"]
+    by_key = {t["key"]: t for t in snap["trends"]}
+    assert list(by_key) == ["SPX", "COMP", "US10Y", "DXY", "KOSPI", "KOSDAQ", "BTC"]
+    assert by_key["KOSPI"]["sessionDate"] == "2026-12-28"
+    assert len(json.dumps(snap).encode("utf-8")) <= ms.MAX_BYTES
+
+    def boom(_symbols):
+        raise RuntimeError("down")
+
+    broken = ms.build_snapshot(closes, lambda: {}, TNOW, fetch_history=boom)
+    assert broken["trends"] == []
+    assert broken["instruments"] == snap["instruments"]
