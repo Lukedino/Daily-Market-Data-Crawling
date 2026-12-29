@@ -15,7 +15,7 @@ Crypto:
 import logging
 import math
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
@@ -173,6 +173,18 @@ def _fetch_ratios_snapshot(ticker: str, snap_date: date) -> dict:
         except Exception:
             return None
 
+    def _day(val) -> Optional[date]:
+        """야후의 초 단위 시각 → UTC 날짜, 숫자가 아니거나 범위를 벗어나면 None."""
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        try:
+            return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=val)).date()
+        except (OverflowError, ValueError):
+            return None
+
+    def _text(val) -> Optional[str]:
+        return (val.strip() or None) if isinstance(val, str) else None
+
     try:
         info = yf.Ticker(ticker).info or {}
     except Exception as e:
@@ -204,6 +216,18 @@ def _fetch_ratios_snapshot(ticker: str, snap_date: date) -> dict:
         "RevenueGrowth":     _pct(info.get("revenueGrowth")),
         "EarningsGrowth":    _pct(info.get("earningsGrowth")),
         "CurrentRatio":      _val(info.get("currentRatio")),
+        # PER·PEG 재료 — 위와 같은 info 응답이라 추가 요청 없음. 뜻·주의는 docs/us-ratios-valuation-fields.md
+        "SnapPrice":         _val(info.get("regularMarketPrice")),
+        "SnapPriceDate":     _day(info.get("regularMarketTime")),
+        "PriceCurrency":     _text(info.get("currency")),
+        "FinancialCurrency": _text(info.get("financialCurrency")),
+        "ForwardEPS":        _val(info.get("forwardEps")),
+        "EPSCurrentYear":    _val(info.get("epsCurrentYear")),
+        "LastFiscalYearEnd": _day(info.get("lastFiscalYearEnd")),
+        "NextFiscalYearEnd": _day(info.get("nextFiscalYearEnd")),
+        "MostRecentQuarter": _day(info.get("mostRecentQuarter")),
+        "LastSplitDate":     _day(info.get("lastSplitDate")),
+        "LastSplitFactor":   _text(info.get("lastSplitFactor")),
     }
 
 

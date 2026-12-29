@@ -30,7 +30,11 @@ def test_committed_slots_are_empty_and_readable(market, kind, year):
     root = Path(maker.__file__).resolve().parents[1] / "financials_placeholders"
     path = root / market / kind / f"{market}_{kind}_{year}.parquet"
     empty = db._read_path(path, kind, year)
-    assert empty.empty and list(empty.columns) == db._columns(kind)
+    # Drive 에 이미 올린 슬롯과 같은 파일이다. 뒤에 붙은 열(2026-12-30)은 첫 저장 때 생긴다.
+    expected = db._columns(kind)
+    if kind == "ratios":
+        expected = expected[:expected.index("CurrentRatio") + 1]
+    assert empty.empty and list(empty.columns) == expected
 
 
 def test_failed_market_is_printed_in_the_public_log():
