@@ -26,7 +26,15 @@ _RATIOS_COLS = [
     "PE", "ForwardPE", "PB", "PS", "ROE", "ROA", "DebtToEquity", "Beta",
     "HeldPctInstitutions", "DividendYield", "EPS", "ProfitMargin", "OperatingMargin",
     "RevenueGrowth", "EarningsGrowth", "CurrentRatio",
+    # PER·PEG 재료(2026-12-30, US 만) — 뜻은 docs/us-ratios-valuation-fields.md. 뒤에만 붙인다.
+    "SnapPrice", "SnapPriceDate", "PriceCurrency", "FinancialCurrency", "ForwardEPS",
+    "EPSCurrentYear", "LastFiscalYearEnd", "NextFiscalYearEnd", "MostRecentQuarter",
+    "LastSplitDate", "LastSplitFactor",
 ]
+# 숫자가 아닌 비율 열 — 숫자 검사에서 뺀다.
+_RATIOS_DATE_COLS = {"SnapPriceDate", "LastFiscalYearEnd", "NextFiscalYearEnd",
+                     "MostRecentQuarter", "LastSplitDate"}
+_RATIOS_TEXT_COLS = {"PriceCurrency", "FinancialCurrency", "LastSplitFactor"}
 
 
 class FinancialsStateError(RuntimeError):
@@ -113,6 +121,7 @@ def _validated_frame(frame, kind, year=None):
             raise FinancialsStateError("financials_period_invalid")
     text = {"Ticker", "PeriodDate", "SnapDate", "Name", "Sector", "Industry", "Year", "Quarter"}
     if kind == "ratios":
+        text |= _RATIOS_DATE_COLS | _RATIOS_TEXT_COLS
         # 비율의 ±inf 는 "정의되지 않음"(이익 0 이하의 PER 등)이다. 09-22 이전 코드가
         # 그대로 저장한 기준본(us_ratios_2026: PE·PS 4행)을 결측으로 읽어, 손상이 아닌
         # 값 하나가 월간 실행 전체를 막지 않게 한다. 문자열 등 다른 이상값은 그대로 거부.

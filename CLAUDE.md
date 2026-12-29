@@ -228,6 +228,13 @@ Market | MarketId | Rank | Date
 
 ---
 
+## US 비율의 PER·PEG 재료 열 (2026-12-30)
+
+`us_ratios` 뒤쪽 11개 열(`SnapPrice`~`LastSplitFactor`)의 뜻·계산법·함정은 [docs/us-ratios-valuation-fields.md](docs/us-ratios-valuation-fields.md).
+불변식: 추가 요청 0(이미 받는 `info` 응답에서만 꺼낸다) · 값이 비거나 이상하면 결측, 수집은 계속 · 새 열은 맨 뒤에만 붙인다 · 옛 행과 크립토는 비어 있다.
+
+---
+
 ## 공식값 정정 (kr-daily · kr-backfill · kr-settle)
 
 당일 fdr 스냅숏은 **잠정값**이다(거래량은 공식보다 항상 작고, 일부 가격도 다르다). 공식 원천은

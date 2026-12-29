@@ -23,7 +23,9 @@ from data import financials_db  # noqa: E402
 
 SLOTS = (("us", "financials"), ("us", "ratios"), ("crypto", "ratios"))
 _TYPES = {"Ticker": pa.string(), "Name": pa.string(), "Sector": pa.string(), "Industry": pa.string(),
-          "PeriodDate": pa.date32(), "SnapDate": pa.date32(), "Year": pa.int64(), "Quarter": pa.int64()}
+          "PeriodDate": pa.date32(), "SnapDate": pa.date32(), "Year": pa.int64(), "Quarter": pa.int64(),
+          **dict.fromkeys(financials_db._RATIOS_DATE_COLS, pa.date32()),
+          **dict.fromkeys(financials_db._RATIOS_TEXT_COLS, pa.string())}
 
 
 def write(directory: Path, years) -> list[Path]:

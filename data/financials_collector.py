@@ -14,8 +14,9 @@ Crypto:
 
 import logging
 import math
+import re
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
@@ -173,12 +174,40 @@ def _fetch_ratios_snapshot(ticker: str, snap_date: date) -> dict:
         except Exception:
             return None
 
+    # 아래 넷은 PER·PEG 재료 열 전용이다. 이상한 값 하나가 기존 열의 저장까지 막지 않게 결측으로 바꾼다.
+    def _eps(val) -> Optional[float]:
+        """적자·0 은 정상 값이라 그대로 둔다."""
+        return None if isinstance(val, bool) else _val(val)
+
+    def _day(val, ahead: int = 3 * 365 + 1) -> Optional[date]:
+        """야후의 초 단위 시각 → UTC 날짜. 1980-01-01 ~ 수집일 + ahead 일 밖이면 None."""
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        try:
+            day = (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=val)).date()
+        except (OverflowError, ValueError):
+            return None
+        return day if date(1980, 1, 1) <= day <= snap_date + timedelta(days=ahead) else None
+
+    def _currency(val) -> Optional[str]:
+        """영문 3자만. GBp(펜스) 같은 소단위 표기가 있어 대소문자를 바꾸지 않는다."""
+        ok = isinstance(val, str) and re.fullmatch(r"[A-Za-z]{3}", val) and val.lower() != "nan"
+        return val if ok else None
+
+    def _split(val) -> Optional[str]:
+        """'양수:양수' 만(역분할 "1:20"·소수 "1.5:1" 포함)."""
+        number = r"\d{1,9}(?:\.\d{1,9})?"
+        if not isinstance(val, str) or not re.fullmatch(f"{number}:{number}", val, re.ASCII):
+            return None
+        return val if all(float(part) > 0 for part in val.split(":")) else None
+
     try:
         info = yf.Ticker(ticker).info or {}
     except Exception as e:
         logger.debug("[FinancialsCollector] ratios_fetch_failed (%s)", type(e).__name__)
         info = {}
 
+    price = _eps(info.get("regularMarketPrice"))
     return {
         "Ticker":            ticker,
         "SnapDate":          snap_date,
@@ -204,6 +233,18 @@ def _fetch_ratios_snapshot(ticker: str, snap_date: date) -> dict:
         "RevenueGrowth":     _pct(info.get("revenueGrowth")),
         "EarningsGrowth":    _pct(info.get("earningsGrowth")),
         "CurrentRatio":      _val(info.get("currentRatio")),
+        # PER·PEG 재료 — 위와 같은 info 응답이라 추가 요청 없음. 뜻·주의는 docs/us-ratios-valuation-fields.md
+        "SnapPrice":         price if price is not None and price > 0 else None,
+        "SnapPriceDate":     _day(info.get("regularMarketTime"), ahead=1),
+        "PriceCurrency":     _currency(info.get("currency")),
+        "FinancialCurrency": _currency(info.get("financialCurrency")),
+        "ForwardEPS":        _eps(info.get("forwardEps")),
+        "EPSCurrentYear":    _eps(info.get("epsCurrentYear")),
+        "LastFiscalYearEnd": _day(info.get("lastFiscalYearEnd")),
+        "NextFiscalYearEnd": _day(info.get("nextFiscalYearEnd")),
+        "MostRecentQuarter": _day(info.get("mostRecentQuarter")),
+        "LastSplitDate":     _day(info.get("lastSplitDate")),
+        "LastSplitFactor":   _split(info.get("lastSplitFactor")),
     }
 
 
