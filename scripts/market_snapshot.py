@@ -7,7 +7,9 @@
 계약(PA packages/schemas/src/market-snapshot.ts 와 같다):
   {"v": 1, "generatedAt": "YYYY-MM-DDTHH:MM:SSZ",
    "instruments": [{"key", "sessionDate"|null, "close"|null, "changePct"|null}, ...],
-   "kimchi": {"usdtPct", "goldPct", "observedAt"} | null}
+   "kimchi": {"usdtPct", "goldPct", "observedAt"} | null,
+   "trends": [{"key", "sessionDate", "distPct", "above", "streak", "priorStreak", "rising"}, ...]}
+trends 는 200일선 신호등 원천이다(2026-12-29). 계산하지 못한 종목은 목록에서 빠진다(값을 지어내지 않는다).
 """
 from __future__ import annotations
 
@@ -30,6 +32,15 @@ KR_FALLBACK_SYMBOLS = ("^KS11", "^KQ11")
 KR_FALLBACK_TOLERANCE = 0.002  # 겹치는 날 종가가 0.2% 넘게 다르면 기준이 다른 것으로 보고 쓰지 않는다
 KR_FALLBACK_LOOKBACK_DAYS = 15
 KST_OFFSET = timedelta(hours=9)
+# 200일선 신호등 — 완성된 일봉만 쓴다
+TREND_WINDOW = 200
+TREND_SLOPE_BARS = 20
+TREND_PERIOD = "2y"
+TREND_MAX_SPAN_DAYS = 330  # 최근 200봉이 이보다 길게 퍼져 있으면 봉이 빠진 자료다(주식 200봉 ≈ 290일)
+TREND_MAX_SPAN_DAYS_CRYPTO = 210  # 크립토는 쉬는 날이 없어 200봉 = 199일
+TREND_MAX_STREAK = 999
+# 키 → 그 날짜의 봉이 완성되는 시각(그날 00:00 UTC 부터의 시간). 미국 정규장 마감은 늦어도 21:00 UTC, 한국 15:30 KST, 크립토는 UTC 자정, 달러지수는 뉴욕 17시(겨울 22:00 UTC)
+TREND_COMPLETE_HOURS = {"SPX": 21, "COMP": 21, "KOSPI": 7, "KOSDAQ": 7, "BTC": 24, "ETH": 24, "US10Y": 21, "DXY": 22}
 
 
 @dataclass(frozen=True)
@@ -142,10 +153,61 @@ def fetch_kr_index_fdr(symbols: list[str]) -> dict[str, Closes]:
     return out
 
 
-def fetch_closes_yahoo(symbols: list[str]) -> dict[str, Closes]:
+def completed_closes(key: str, rows: Closes, now: datetime) -> Closes:
+    """결측과 아직 끝나지 않은 봉을 뺀 (날짜, 종가) 목록."""
+    done = now.astimezone(timezone.utc) - timedelta(hours=TREND_COMPLETE_HOURS[key])
+    return sorted({d: float(c) for d, c in rows if _usable(c) and datetime(d.year, d.month, d.day, tzinfo=timezone.utc) <= done}.items())
+
+
+def trend_from_closes(key: str, rows: Closes, now: datetime) -> dict | None:
+    """완성된 일봉으로 200일선 대비 위치를 만든다. 봉이 모자라거나 듬성듬성하면 None.
+
+    streak = 지금 쪽(위/아래)에 연속으로 머문 봉 수, priorStreak = 그 직전 반대쪽 연속 봉 수(모르면 0). 종가가 같으면 위로 본다."""
+    clean = completed_closes(key, rows, now)
+    max_span = TREND_MAX_SPAN_DAYS_CRYPTO if key in ("BTC", "ETH") else TREND_MAX_SPAN_DAYS
+    if len(clean) < TREND_WINDOW + TREND_SLOPE_BARS or (clean[-1][0] - clean[-TREND_WINDOW][0]).days > max_span:
+        return None
+    closes = [c for _, c in clean]
+    averages = [math.fsum(closes[i - TREND_WINDOW + 1:i + 1]) / TREND_WINDOW for i in range(TREND_WINDOW - 1, len(closes))]
+    sides = [c >= a for c, a in zip(closes[TREND_WINDOW - 1:], averages)]
+    runs: list[int] = []
+    for i, side in enumerate(sides):
+        if i and side == sides[i - 1]:
+            runs[-1] += 1
+        else:
+            runs.append(1)
+    return {
+        "key": key,
+        "sessionDate": clean[-1][0].isoformat(),
+        "distPct": round((closes[-1] / averages[-1] - 1.0) * 100.0, 2),
+        "above": sides[-1],
+        "streak": min(runs[-1], TREND_MAX_STREAK),
+        "priorStreak": min(runs[-2], TREND_MAX_STREAK) if len(runs) > 1 else 0,
+        "rising": averages[-1] > averages[-1 - TREND_SLOPE_BARS],
+    }
+
+
+def build_trends(fetch_history: Callable[[list[str]], dict[str, Closes]], now: datetime,
+                 fetch_kr_fallback: Callable[[list[str]], dict[str, Closes]] | None = None) -> list[dict]:
+    """신호등 종목만 따로 길게 받는다 — 실패해도 숫자 줄(instruments)은 그대로다."""
+    symbols = {i.key: i.symbol for i in INSTRUMENTS if i.key in TREND_COMPLETE_HOURS}
+    try:
+        history = fetch_history(list(symbols.values()))
+    except Exception as exc:
+        print(f"market_snapshot: trend history unavailable ({type(exc).__name__})")
+        return []
+    # 장중 미완성 봉을 먼저 뺀다 — 남겨 두면 보조 원천이 이어 붙을 자리(마지막 봉)를 막는다
+    history = {symbol: completed_closes(key, history.get(symbol, []), now) for key, symbol in symbols.items()}
+    if fetch_kr_fallback is not None:
+        apply_kr_fallback(history, fetch_kr_fallback, now)
+    found = [trend_from_closes(key, history.get(symbol, []), now) for key, symbol in symbols.items()]
+    return [t for t in found if t is not None]
+
+
+def fetch_closes_yahoo(symbols: list[str], period: str = "10d") -> dict[str, Closes]:
     import yfinance as yf
 
-    frame = yf.download(symbols, period="10d", interval="1d", group_by="ticker", auto_adjust=False,
+    frame = yf.download(symbols, period=period, interval="1d", group_by="ticker", auto_adjust=False,
                         progress=False, threads=False)
     return closes_from_frame(frame, symbols)
 
@@ -180,7 +242,8 @@ def apply_kr_fallback(closes: dict[str, Closes], fetch_kr_fallback: Callable[[li
 
 
 def build_snapshot(fetch_closes: Callable[[list[str]], dict[str, Closes]], fetch_state: Callable[[], object], now: datetime,
-                   fetch_kr_fallback: Callable[[list[str]], dict[str, Closes]] | None = None) -> dict:
+                   fetch_kr_fallback: Callable[[list[str]], dict[str, Closes]] | None = None,
+                   fetch_history: Callable[[list[str]], dict[str, Closes]] | None = None) -> dict:
     symbols = [i.symbol for i in INSTRUMENTS]
     try:
         closes = fetch_closes(symbols)
@@ -201,6 +264,8 @@ def build_snapshot(fetch_closes: Callable[[list[str]], dict[str, Closes]], fetch
         "instruments": instruments,
         "kimchi": kimchi,
     }
+    if fetch_history is not None:
+        snapshot["trends"] = build_trends(fetch_history, now, fetch_kr_fallback)
     if len(json.dumps(snapshot).encode("utf-8")) > MAX_BYTES:
         raise ValueError("snapshot too large")
     return snapshot
@@ -215,11 +280,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="snapshot.json")
     args = parser.parse_args(argv)
     snapshot = build_snapshot(fetch_closes_yahoo, fetch_kimchi_state, datetime.now(timezone.utc),
-                              fetch_kr_fallback=fetch_kr_index_fdr)
+                              fetch_kr_fallback=fetch_kr_index_fdr,
+                              fetch_history=lambda symbols: fetch_closes_yahoo(symbols, TREND_PERIOD))
     write_snapshot(snapshot, Path(args.out))
     filled = sum(1 for i in snapshot["instruments"] if i["close"] is not None)
     # 공개 로그에는 개수만 남긴다(값은 artifact 에만)
-    print(f"market_snapshot: instruments={len(snapshot['instruments'])} filled={filled} kimchi={'yes' if snapshot['kimchi'] else 'no'}")
+    print(f"market_snapshot: instruments={len(snapshot['instruments'])} filled={filled} kimchi={'yes' if snapshot['kimchi'] else 'no'} "
+          f"trends={len(snapshot['trends'])}")
     return 0
 
 
