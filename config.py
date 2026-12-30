@@ -23,7 +23,7 @@ IN_COLAB          = "google.colab" in str(sys.modules)
 # ── 로컬 임시 저장 경로 (Actions 실행 중 → Drive 업로드 후 삭제 가능) ─────────
 LOCAL_DATA_DIR = os.environ.get("LOCAL_DATA_DIR", "data/local")
 
-# 공공데이터포털 인증키(금융위원회_주식시세정보) — KR 공식값 정정용. 없으면 자동 정정만 건너뛴다.
+# 공공데이터포털 인증키(금융위원회_주식시세정보) — KR 공식값 정정의 예비 원천. 없으면 예비를 쓰지 않는다.
 DATA_GO_KR_SERVICE_KEY = os.environ.get("DATA_GO_KR_SERVICE_KEY", "")
 
 # KR 공식값 정정(data/kr_official.py) — 2026-10-10.

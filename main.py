@@ -371,14 +371,13 @@ def _official_apply_mode() -> bool:
     return str(config.KR_OFFICIAL_SETTLE_MODE).strip().lower() == "apply"
 
 
-def _settle_official_years(years, *, settle_from=None, apply=None, full=False, drop_dates=(),
-                           drop_keys=(), reports=None):
+def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=(), drop_keys=(),
+                           reports=None):
     """게시 직전 공식값 정정. 반환: (정정으로 다시 쓴 연도, 공식 원천 실패 오류 또는 None).
 
     공식 원천을 못 받거나 형식이 틀리면 그 연도는 건드리지 않고 오류를 돌려준다 —
-    호출자는 잠정 데이터를 게시한 뒤 그 오류로 실패해 알림을 보낸다. 며칠은 받고 중간에
+    호출자는 잠정 데이터를 게시한 뒤 그 오류로 실패해 알림을 보낸다. 예비 원천이 며칠을 채우다
     멈췄으면(report["stopped"]) 받은 데까지 정정하고 같은 방식으로 알린다.
-    full=False(자동)는 최근 며칠만, True(kr-settle)는 하한부터 전부 원천에 묻는다.
     apply 를 주지 않으면 config.KR_OFFICIAL_SETTLE_MODE 를 따른다. 계획 모드는 쓰지 않는다.
     자동 경로는 계획 모드의 오류를 로그로만 남긴다(_automatic_official_error).
     """
@@ -389,12 +388,12 @@ def _settle_official_years(years, *, settle_from=None, apply=None, full=False, d
     settled, failure = [], None
     started = time.monotonic()
     for year in sorted(set(years)):
-        # 자동 경로의 시간 상한은 연도마다가 아니라 합계다 — 정정이 당일 게시 앞에서 돈다.
-        left = None if full else max(0, kr_official.AUTO_LIMITS[1] - (time.monotonic() - started))
+        # 예비 원천의 시간 상한은 연도마다가 아니라 합계다 — 정정이 당일 게시 앞에서 돈다.
+        left = max(0, kr_official.PORTAL_MAX_SECONDS - (time.monotonic() - started))
         year_drops = [d for d in drop_dates if str(d).startswith(f"{int(year)}-")]
         year_keys = [(c, d) for c, d in drop_keys if str(d).startswith(f"{int(year)}-")]
         try:
-            report = kr_official.settle_year(int(year), settle_from=floor, apply=apply, full=full,
+            report = kr_official.settle_year(int(year), settle_from=floor, apply=apply,
                                              max_seconds=left, drop_dates=year_drops,
                                              drop_keys=year_keys)
         except (kr_collector.KrCollectionError, kr_db_errors()) as error:
@@ -485,7 +484,7 @@ def run_kr_settle(args):
     targets = [year for year in years if states.get(year) == "ok"]
     reports = []
     settled, official_error = _settle_official_years(targets, settle_from=floor.date().isoformat(),
-                                                     apply=not plan, full=True, drop_dates=drops, drop_keys=keys,
+                                                     apply=not plan, drop_dates=drops, drop_keys=keys,
                                                      reports=reports)
     report_path = getattr(args, "report", None)
     if report_path:
@@ -493,9 +492,6 @@ def run_kr_settle(args):
         from pathlib import Path
         Path(report_path).write_text(json.dumps(reports, ensure_ascii=False, indent=2, default=str),
                                      encoding="utf-8")
-    if any(report.get("key_absent") for report in reports):
-        from data.kr_collector import KrCollectionError
-        raise KrCollectionError("kr_official_key_absent")      # 수동 실행은 조용히 건너뛰지 않는다
     if plan:
         if official_error is not None:
             raise official_error
@@ -573,6 +569,7 @@ def run_kr_daily(args, today=None):
         logger.info("dry_run")
         return
 
+    import config
     from datetime import date, timedelta
     from data import kr_collector, kr_db, krx_calendar
     import pandas as pd
@@ -763,11 +760,13 @@ def run_kr_daily(args, today=None):
     #     success 로 끝나 하류 ML 이 7일 막혔다. 실패는 kr-daily.yml 텔레그램 알림으로 간다.
     _require_daily_coverage(df, coverage_reference,
                             source="yfinance_fallback" if used_fallback else "fdr_snapshot")
-    updated = kr_db.append_rows(df, ohlc_only=used_fallback)
+    from data import kr_official
+    updated = kr_db.append_rows(kr_official.without_portal_confirmed(df), ohlc_only=used_fallback)
 
-    # 4b. 공식값 정정(2026-10-10) — 게시 직전에 공식 원천이 실제로 제공한 날짜를 공식 OHLCV 로
+    # 4b. 공식값 정정(2026-10-10) — 게시 직전에 marcap 이 실제로 제공한 날짜를 공식 OHLCV 로
     #     바꾸고 빠진 종목·날짜를 채운다. 오늘 잠정 수집이 공식 날짜를 건드렸더라도 여기서
     #     되돌아가므로 게시본에는 공식값이 남는다. 1월엔 전년도 12월 잠정분도 정정한다.
+    #     marcap 이 없거나 오래됐으면 확정 경계 뒤를 예비 원천(공공데이터포털)으로 채운다.
     settle_years = [current_year]
     if today.month == 1:
         prev_year = current_year - 1
@@ -777,8 +776,9 @@ def run_kr_daily(args, today=None):
     settled, official_error = _settle_official_years(settle_years, reports=reports)
     official_error = _automatic_official_error(official_error)
     if official_error is None and _official_apply_mode():
-        # 전년도 12월분이 1월에 끝내 확정되지 않아도 알린다(2월부터는 자동으로 정정하지 않는다).
-        official_error = next(filter(None, (_official_staleness(y, reports) for y in settle_years)), None)
+        # 예비 원천을 쓰면 1월엔 전년도 12월분이 남아도 알린다(2월부터는 자동으로 정정하지 않는다).
+        watched = settle_years if config.DATA_GO_KR_SERVICE_KEY.strip() else [current_year]
+        official_error = next(filter(None, (_official_staleness(y, reports) for y in watched)), None)
     updated = sorted(set(updated) | set(settled))
 
     # 5. Drive 업로드
@@ -872,12 +872,8 @@ def run_kr_backfill(args):
 
     kr_collector.validate_price_basis(df)
     from data import kr_official
-    # 이미 공식으로 확정된 날짜는 yfinance 로 덮지 않는다(자동 정정은 최근 며칠만 다시 본다).
-    df = kr_official.without_confirmed_dates(df)
-    if df.empty:
-        logger.info("[KrBackfill] 요청 구간이 모두 공식 확정분 — 쓸 것이 없다")
-        return
-    updated = kr_db.append_rows(df, ohlc_only=True)
+    updated = kr_db.append_rows(kr_official.without_portal_confirmed(df), ohlc_only=True)
+    # 수동 백필(yfinance)이 공식 날짜를 덮었으면 게시 전에 공식값으로 되돌린다.
     settled, official_error = _settle_official_years(updated)
     official_error = _automatic_official_error(official_error)
     updated = sorted(set(updated) | set(settled))
@@ -1047,7 +1043,7 @@ def main():
             "financials-update: US 재무제표 + Crypto 시장 데이터 수집 / "
             "kr-daily: KR 오늘 스냅샷 수집 (FDR) / "
             "kr-backfill: KR 과거 누락 구간 수집 (yfinance) / "
-            "kr-settle: KR 잠정값을 공식 일봉(공공데이터포털)으로 정정 (--start-date 하한) / "
+            "kr-settle: KR 잠정값을 공식 일봉(FinanceData/marcap, 예비 공공데이터포털)으로 정정 (--start-date 하한) / "
             "sector-meta: US/Crypto 종목 메타데이터 수집 (Sector/Industry, 주 1회) / "
             "kr-index-daily: KR 지수(KOSPI·KOSDAQ) 일봉 증분 / "
             "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01) / "

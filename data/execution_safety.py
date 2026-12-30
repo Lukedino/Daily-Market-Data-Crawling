@@ -57,7 +57,7 @@ _SOURCES = {
     "main.py", "execution_safety.py", "collector.py", "historical.py", "storage.py",
     "progress.py", "drive_uploader.py", "ohlc_collector.py", "ohlc_db.py",
     "kr_collector.py", "kr_db.py", "financials_collector.py", "financials_db.py",
-    "kr_financials_collector.py", "kr_filings.py", "kr_index.py", "kr_official.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
+    "kr_financials_collector.py", "kr_filings.py", "kr_index.py", "resave_ohlc.py", "verify_ohlc.py", "verify_kr.py",
 }
 _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "collection_started", "collection_completed", "dry_run", "status_requested",
@@ -72,7 +72,7 @@ _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "kr_coverage_gap_blocked",
            "kr_official_settled", "kr_official_absent", "kr_official_failed",
            "kr_official_stale", "kr_official_planned", "kr_closed_sessions_dropped",
-           "kr_official_key_absent", "kr_official_dates_kept",
+           "kr_official_fallback_used", "kr_official_dates_kept",
            "kr_index_up_to_date", "kr_index_closed_rows_excluded", "kr_index_saved", "kr_index_stored_sessions_kept",
            "kr_index_fallback_used", "kr_index_fallback_failed", "kr_index_fallback_mismatch",
            "kr_index_incomplete", "kr_index_basis_mismatch", "kr_index_source_failed",
@@ -120,7 +120,7 @@ _ERROR_CODES = {
     "kr_index_baseline_absent", "kr_index_basis_mismatch",
     "kr_index_incomplete", "kr_index_slot_absent", "kr_index_source_failed",
     "kr_index_values_invalid", "kr_local_filename_invalid", "kr_official_invalid", "kr_closed_session_unverified", "kr_prelisting_row_unverified",
-    "kr_official_gap", "kr_official_key_absent", "kr_official_key_rejected",
+    "kr_official_gap", "kr_official_key_rejected",
     "kr_official_stale", "kr_official_unavailable", "kr_read_failed", "kr_save_failed",
     "kr_status_save_failed",
     "kr_snapshot_invalid", "kr_source_failed", "kr_source_redirected", "kr_source_too_large", "ohlc_baseline_absent",
@@ -140,7 +140,8 @@ _ERROR_CODES = {
 
 
 _DATE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}")
-_METRIC_SOURCES = frozenset({"fdr_snapshot", "yfinance_fallback", "save_year", "official_datago"})
+_METRIC_SOURCES = frozenset({"fdr_snapshot", "yfinance_fallback", "save_year", "official_marcap",
+                             "official_datago", "official_marcap_datago"})
 
 
 def _metric_date(value):

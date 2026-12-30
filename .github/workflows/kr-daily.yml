@@ -39,7 +39,7 @@ jobs:
         env:
           GDRIVE_OHLC_FOLDER_ID:       ${{ secrets.GDRIVE_OHLC_FOLDER_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
-          # 공공데이터포털 금융위원회_주식시세정보 — 공식값 정정. 미등록이면 정정만 건너뛴다.
+          # 공공데이터포털 금융위원회_주식시세정보 — 공식값 정정의 예비 원천. 미등록이면 marcap 만 쓴다.
           DATA_GO_KR_SERVICE_KEY:      ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
           # 입력은 run: 에 직접 보간하지 않고 env 로 받는다(2026-W50 보안 점검).
           DRY_RUN:                     ${{ inputs.dry_run || 'false' }}

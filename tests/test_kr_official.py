@@ -1,9 +1,10 @@
 """
 KR 잠정 일봉 → 공식 일봉 정정 (data/kr_official.py, 2026-10-10).
 
-kr-daily 의 1순위 원천(FDR 캐시 최종본)은 공식 일봉과 다른 날이 많다. 당일은 그 원천으로 잠정
-수집하고, 게시 직전마다 공식 원천(공공데이터포털 금융위원회_주식시세정보, 2026-12-30 에
-FinanceData/marcap 에서 교체)이 제공한 날짜를 공식값으로 정정한다.
+kr-daily 의 1순위 원천(FDR 캐시 최종본)은 2026년 실측에서 공식 일봉과 종가 11만 행·거래량
+11만 행이 달랐다(다르면 거래량은 100% 적음). FinanceData/marcap 과 yfinance 원시가는 서로
+독립인데 정확히 일치해 공식값으로 쓴다. marcap 은 하루~이틀 늦게 게시되므로 당일은 기존
+원천으로 잠정 수집하고, 게시 직전마다 marcap 이 제공한 날짜를 공식값으로 정정한다.
 
 여기서 잠그는 것
   - 잠정 행을 공식 행 전체(OHLCV 포함 18열)로 교체하고, 빠진 종목·날짜를 복구한다
@@ -13,6 +14,7 @@ FinanceData/marcap 에서 교체)이 제공한 날짜를 공식값으로 정정�
   - 하한 이전 날짜와 KR_OFFICIAL_MIN_YEAR 이전 연도는 건드리지 않는다
   - 공식 확정 경계·정정 이력은 parquet 메타데이터에 남고, 잠정 저장이 그것을 지우지 않는다
 """
+import io
 import json
 import logging
 import sys
@@ -67,14 +69,7 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(kr_db, "_STATUS_PATH", tmp_path / "meta" / "kr_status.json")
     monkeypatch.setattr(config, "KR_OFFICIAL_SETTLE_FROM", DAYS[0].date().isoformat())
     monkeypatch.setattr(config, "KR_OFFICIAL_MIN_YEAR", YEAR)
-    monkeypatch.setattr(krx_calendar, "session_status", _weekdays_open)
-    monkeypatch.setattr(kr_official, "_today", lambda: DAYS[-1].date())
     return kr_db
-
-
-def _weekdays_open(day):
-    """합성 날짜용 달력 — 실제 공휴일(3/2 대체공휴일 등)과 무관하게 평일이면 거래일."""
-    return ("closed", "주말") if day.weekday() >= 5 else ("open", "")
 
 
 def _provisional(db, days=DAYS[:5], codes=CODES):
@@ -193,7 +188,70 @@ def test_years_before_the_minimum_are_never_touched(db, monkeypatch):
     assert kr_db.local_path(YEAR).read_bytes() == before
 
 
-# ── 공식 프레임 검증 (받기는 아래 '공공데이터포털 원천' 절) ───────────────────────
+# ── 공식 원천 받기·검증 ────────────────────────────────────────────────────────
+
+class _Response:
+    def __init__(self, status, body=b""):
+        self.status_code, self.body = status, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def iter_content(self, size):
+        yield self.body
+
+
+def _parquet_bytes(frame):
+    buffer = io.BytesIO()
+    frame.to_parquet(buffer, index=False)
+    return buffer.getvalue()
+
+
+@pytest.mark.real_official_fetch
+def test_fetch_validates_and_normalizes_the_official_file():
+    body = _parquet_bytes(pd.concat([_rows(d) for d in DAYS[:2]]))
+    frame = kr_official.fetch_official_year(YEAR, request_get=lambda url, **k: _Response(200, body))
+    assert list(frame.columns) == kr_db.SCHEMA_COLS and len(frame) == 2 * len(CODES)
+
+
+@pytest.mark.real_official_fetch
+def test_missing_year_file_is_absent_not_a_failure():
+    with pytest.raises(kr_official.OfficialAbsent):
+        kr_official.fetch_official_year(YEAR, request_get=lambda url, **k: _Response(404))
+
+
+@pytest.mark.real_official_fetch
+@pytest.mark.parametrize("response, code", [
+    (lambda url, **k: _Response(500), "kr_official_unavailable"),
+    (lambda url, **k: _Response(200, b""), "kr_official_unavailable"),
+    (lambda url, **k: _Response(200, b"not a parquet"), "kr_official_invalid"),
+])
+def test_fetch_failures_are_typed(response, code):
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        kr_official.fetch_official_year(YEAR, request_get=response)
+    assert caught.value.args[0] == code
+
+
+@pytest.mark.real_official_fetch
+def test_oversized_official_file_is_rejected_before_it_is_loaded(monkeypatch):
+    monkeypatch.setattr(kr_official, "OFFICIAL_MAX_ROWS", len(CODES))
+    body = _parquet_bytes(pd.concat([_rows(d) for d in DAYS[:2]]))
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        kr_official.fetch_official_year(YEAR, request_get=lambda url, **k: _Response(200, body))
+    assert caught.value.args[0] == "kr_official_invalid"
+
+
+@pytest.mark.real_official_fetch
+def test_network_exception_is_typed():
+    def boom(url, **k):
+        raise ConnectionError("synthetic")
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        kr_official.fetch_official_year(YEAR, request_get=boom)
+    assert caught.value.args[0] == "kr_official_unavailable"
+
 
 @pytest.mark.parametrize("mutate", [
     lambda f: f.assign(Date=pd.Timestamp(f"{YEAR - 1}-12-30")),          # 다른 연도
@@ -217,6 +275,8 @@ def test_malformed_official_frames_are_rejected(mutate):
 def daily(db, monkeypatch):
     record = SimpleNamespace(uploads=[], status=None)
     monkeypatch.setattr(config, "KR_OFFICIAL_SETTLE_MODE", "apply")      # 일괄 정정 승인 뒤 상태
+    monkeypatch.setattr(krx_calendar, "session_status", lambda day: ("open", ""))
+    monkeypatch.setattr(krx_calendar, "trading_days", lambda a, b: [])
     monkeypatch.setattr(kr_db, "ensure_year_baselines", lambda years, **k: {y: "ok" for y in years})
     monkeypatch.setattr(kr_db, "upload_years", lambda years, **k: record.uploads.append(sorted(years)) or [])
     monkeypatch.setattr(kr_db, "save_status", lambda d, n: setattr(record, "status", d))
@@ -228,7 +288,7 @@ def daily(db, monkeypatch):
 
 def _run_daily(monkeypatch, today_rows, official):
     monkeypatch.setattr(kr_collector, "collect_daily", lambda: today_rows)
-    monkeypatch.setattr(kr_official, "fetch_official_days", official)
+    monkeypatch.setattr(kr_official, "fetch_official_year", official)
     kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True),
                          today=today_rows.Date.max().date())
 
@@ -284,7 +344,7 @@ def test_manual_backfill_cannot_leave_provisional_values_on_official_days(daily,
     kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:4]))
     yahoo = pd.concat([_rows(d, close=990.0) for d in DAYS[1:3]], ignore_index=True)
     monkeypatch.setattr(kr_collector, "collect_backfill", lambda *a, **k: yahoo)
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda year, **k: _official(DAYS[:4]))
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda year, **k: _official(DAYS[:4]))
     kr_main.run_kr_backfill(SimpleNamespace(dry_run=False, upload_drive=True,
                                             start_date=DAYS[1].date().isoformat(),
                                             end_date=DAYS[2].date().isoformat()))
@@ -294,7 +354,7 @@ def test_manual_backfill_cannot_leave_provisional_values_on_official_days(daily,
 
 def test_manual_settle_lowers_the_floor_only_when_asked(daily, monkeypatch):
     monkeypatch.setattr(config, "KR_OFFICIAL_SETTLE_FROM", DAYS[3].date().isoformat())
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda year, **k: _official(DAYS[:4]))
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda year, **k: _official(DAYS[:4]))
     kr_main.run_kr_settle(SimpleNamespace(dry_run=False, upload_drive=True, start_date=None))
     saved = _saved()
     assert saved[saved.Date < DAYS[3]].Close.eq(1000.0).all(), "기본 하한 이전은 그대로"
@@ -307,7 +367,7 @@ def test_manual_settle_never_touches_closed_years(daily, monkeypatch, tmp_path):
     previous = pd.concat([_rows(d) for d in pd.bdate_range(f"{YEAR - 1}-12-21", periods=5)])
     kr_db.save_year(previous, YEAR - 1)
     before = kr_db.local_path(YEAR - 1).read_bytes()
-    monkeypatch.setattr(kr_official, "fetch_official_days",
+    monkeypatch.setattr(kr_official, "fetch_official_year",
                         lambda year, **k: _official(DAYS[:4]) if year == YEAR else pytest.fail("closed year fetched"))
     kr_main.run_kr_settle(SimpleNamespace(dry_run=False, upload_drive=True,
                                           start_date=f"{YEAR - 1}-01-02"))
@@ -315,7 +375,7 @@ def test_manual_settle_never_touches_closed_years(daily, monkeypatch, tmp_path):
 
 
 def test_settle_dry_run_touches_nothing(daily, monkeypatch):
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda *a, **k: pytest.fail("fetched"))
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda *a, **k: pytest.fail("fetched"))
     before = kr_db.local_path(YEAR).read_bytes()
     kr_main.run_kr_settle(SimpleNamespace(dry_run=True, upload_drive=True, start_date=None))
     assert kr_db.local_path(YEAR).read_bytes() == before and daily.uploads == []
@@ -475,7 +535,7 @@ def test_daily_in_plan_mode_does_not_alert_on_official_outage(daily, monkeypatch
 
 
 def test_plan_runs_the_write_path_without_writing(daily, monkeypatch, tmp_path):
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda year, **k: _official(DAYS[:4]))
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda year, **k: _official(DAYS[:4]))
     before = kr_db.local_path(YEAR).read_bytes()
     report_path = tmp_path / "plan.json"
     kr_main.run_kr_settle(_settle_args(plan=True, report=str(report_path)))
@@ -489,7 +549,7 @@ def test_plan_runs_the_write_path_without_writing(daily, monkeypatch, tmp_path):
 
 
 def test_plan_and_apply_share_the_coverage_gate(daily, monkeypatch):
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda year, **k: _official(DAYS[:4]))
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda year, **k: _official(DAYS[:4]))
 
     def refuse(*a, **k):
         raise kr_db.KrCoverageError("kr_coverage_gap")
@@ -504,7 +564,7 @@ def test_plan_and_apply_share_the_coverage_gate(daily, monkeypatch):
 def test_plan_and_apply_share_the_mass_change_guard(daily, monkeypatch):
     official = _official(DAYS[:4])
     official["Close"] = 5000.0
-    monkeypatch.setattr(kr_official, "fetch_official_days", lambda year, **k: official)
+    monkeypatch.setattr(kr_official, "fetch_official_year", lambda year, **k: official)
     for plan in (True, False):
         with pytest.raises(kr_collector.KrCollectionError) as caught:
             kr_main.run_kr_settle(_settle_args(plan=plan))
@@ -519,9 +579,9 @@ def _with_closed_copy(db, monkeypatch, *, copy=True):
     db.save_year(pd.concat(frames, ignore_index=True), YEAR)
     closed = DAYS[2].date()
     monkeypatch.setattr(krx_calendar, "session_status",
-                        lambda day: ("closed", "휴장") if day == closed else _weekdays_open(day))
+                        lambda day: ("closed", "휴장") if day == closed else ("open", ""))
     official = pd.concat([_rows(d, close=1010.0) for d in (DAYS[0], DAYS[1], DAYS[3])], ignore_index=True)
-    monkeypatch.setattr(kr_official, "fetch_official_days",
+    monkeypatch.setattr(kr_official, "fetch_official_year",
                         lambda year, **k: kr_official.validate_official(official, YEAR))
     return DAYS[2].date().isoformat()
 
@@ -559,11 +619,11 @@ def test_unverified_closed_session_is_never_dropped(daily, db, monkeypatch, case
         monkeypatch.setattr(krx_calendar, "session_status", lambda d: ("open", ""))
     if case == "publication_lag":                                       # 공식이 그날 이전까지만 게시
         official = _rows(DAYS[1], close=1010.0)
-        monkeypatch.setattr(kr_official, "fetch_official_days",
+        monkeypatch.setattr(kr_official, "fetch_official_year",
                             lambda year, **k: kr_official.validate_official(official, YEAR))
     if case == "official_has_day":
         official = pd.concat([_rows(d, close=1010.0) for d in DAYS[:4]], ignore_index=True)
-        monkeypatch.setattr(kr_official, "fetch_official_days",
+        monkeypatch.setattr(kr_official, "fetch_official_year",
                             lambda year, **k: kr_official.validate_official(official, YEAR))
     before = kr_db.local_path(YEAR).read_bytes()
     with pytest.raises(kr_collector.KrCollectionError) as caught:
@@ -597,7 +657,7 @@ def _with_prelisting_rows(db, monkeypatch, *, volume=0):
     db.save_year(pd.concat(frames, ignore_index=True), YEAR)
     official = pd.concat([_rows(d) for d in DAYS[:4]] + [_rows(d, codes=[SPAC], close=2000.0) for d in DAYS[2:4]],
                          ignore_index=True)
-    monkeypatch.setattr(kr_official, "fetch_official_days",
+    monkeypatch.setattr(kr_official, "fetch_official_year",
                         lambda year, **k: kr_official.validate_official(official, YEAR))
     return ",".join(f"{SPAC}:{d.date().isoformat()}" for d in DAYS[:2])
 
@@ -634,7 +694,7 @@ def test_unverified_prelisting_key_is_never_dropped(daily, db, monkeypatch, case
     if case == "official_missing_date":
         official = pd.concat([_rows(d) for d in DAYS[1:4]] + [_rows(d, codes=[SPAC], close=2000.0) for d in DAYS[2:4]],
                              ignore_index=True)
-        monkeypatch.setattr(kr_official, "fetch_official_days",
+        monkeypatch.setattr(kr_official, "fetch_official_year",
                             lambda year, **k: kr_official.validate_official(official, YEAR))
     before = kr_db.local_path(YEAR).read_bytes()
     with pytest.raises(kr_collector.KrCollectionError) as caught:
@@ -643,8 +703,8 @@ def test_unverified_prelisting_key_is_never_dropped(daily, db, monkeypatch, case
     assert kr_db.local_path(YEAR).read_bytes() == before
 
 
-# ── 공공데이터포털 원천 (2026-12-30) ─────────────────────────────────────────────
-# 요청은 전부 가짜 포털이 받는다. 네트워크도 로컬 서버도 쓰지 않는다.
+# ── 예비 원천: 공공데이터포털 (2026-12-30) ─────────────────────────────────────────
+# 요청은 전부 가짜 포털이 받는다. 네트워크도 로컬 서버도 쓰지 않는다. marcap 은 기본이 404 다(conftest).
 
 KEY = "SYNTHETIC+KEY/with=symbols=="
 _ERROR_XML = ("<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>SECRET-BODY</returnAuthMsg>"
@@ -700,12 +760,22 @@ class _Portal:
         return sorted({day for day, _ in self.calls})
 
 
+_REAL_TRADING_DAYS = krx_calendar.trading_days
+
+
+def _weekdays_open(day):
+    """합성 날짜용 달력 — 실제 공휴일과 무관하게 평일이면 거래일."""
+    return ("closed", "주말") if day.weekday() >= 5 else ("open", "")
+
+
 @pytest.fixture
-def portal(db, monkeypatch):
-    """실제 받기 함수에 가짜 포털을 붙인다(real_official_fetch 표시와 함께 쓴다)."""
+def portal(daily, monkeypatch):
     fake = _Portal()
     monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", KEY)
     monkeypatch.setattr(kr_official.requests, "get", fake)
+    monkeypatch.setattr(krx_calendar, "session_status", _weekdays_open)
+    monkeypatch.setattr(krx_calendar, "trading_days", _REAL_TRADING_DAYS)
+    monkeypatch.setattr(kr_official, "_today", lambda: DAYS[-1].date())
     fake.slept = []
     monkeypatch.setattr(kr_official.time, "sleep", fake.slept.append)
     return fake
@@ -717,24 +787,20 @@ def _publish(portal, days, **values):
 
 def _fetch(days, stored=None, **kwargs):
     stored = pd.concat([_rows(d) for d in DAYS[:3]]) if stored is None else stored
-    return kr_official.fetch_official_days(YEAR, days=[d.date() for d in days], stored=stored, **kwargs)
+    return kr_official.fetch_official_days([d.date() for d in days], stored=stored, **kwargs)
 
 
 def _refusal(days=DAYS[:1], **kwargs):
-    with pytest.raises(kr_collector.KrCollectionError) as caught:
-        _fetch(days, **kwargs)
-    return caught.value
+    frame, stopped = _fetch(days, **kwargs)
+    assert frame is None
+    return stopped
 
 
-real = pytest.mark.real_official_fetch
-
-
-@real
 def test_portal_rows_become_the_stored_schema(portal, monkeypatch):
     monkeypatch.setattr(kr_official, "PAGE_ROWS", 60)                       # 150종목 = 3쪽
     _publish(portal, DAYS[:1])
     portal.rows[f"{DAYS[0]:%Y%m%d}"][0]["srtnCd"] = "A" + CODES[0]
-    frame = _fetch(DAYS[:1])
+    frame, _ = _fetch(DAYS[:1])
     assert portal.calls == [(f"{DAYS[0]:%Y%m%d}", page) for page in (1, 2, 3)]
     assert list(frame.columns) == kr_db.SCHEMA_COLS and set(frame.Code) == set(CODES)
     row = frame.iloc[0]
@@ -744,7 +810,6 @@ def test_portal_rows_become_the_stored_schema(portal, monkeypatch):
     assert frame[["Dept", "ChangeCode", "Rank"]].isna().all().all(), "원천이 주지 않는 열은 비운다"
 
 
-@real
 @pytest.mark.parametrize("given", [KEY, "SYNTHETIC%2BKEY%2Fwith%3Dsymbols%3D%3D", f"  {KEY}\n"])
 def test_encoded_and_plain_keys_are_sent_the_same(portal, monkeypatch, given):
     monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", given)
@@ -757,7 +822,6 @@ def _change(field, value):
     return lambda rows: rows[3].update({field: value})
 
 
-@real
 @pytest.mark.parametrize("spoil", [
     _change("basDt", "20200102"), _change("clpr", ""), _change("clpr", "-5"), _change("vs", "NaN"),
     _change("mrktCtg", "NEW"), _change("srtnCd", "12"), _change("srtnCd", CODES[0]),
@@ -769,26 +833,23 @@ def _change(field, value):
 def test_a_day_with_wrong_rows_is_refused(portal, spoil):
     _publish(portal, DAYS[:1])
     spoil(portal.rows[f"{DAYS[0]:%Y%m%d}"])
-    assert _refusal().args == ("kr_official_invalid",)
+    assert _refusal() == "kr_official_invalid"
 
 
-@real
 @pytest.mark.parametrize("pages, total", [((1,), 151), ((2,), 149), ((3,), 151), ((1, 2, 3), 151), ((1, 2, 3), 149)])
 def test_row_count_must_match_and_stay_the_same_across_pages(portal, monkeypatch, pages, total):
     monkeypatch.setattr(kr_official, "PAGE_ROWS", 60)
     _publish(portal, DAYS[:1])
     for page in pages:
         portal.totals[(f"{DAYS[0]:%Y%m%d}", page)] = total
-    assert _refusal().args == ("kr_official_invalid",)
+    assert _refusal() == "kr_official_invalid"
 
 
-@real
 def test_a_day_without_any_neighbour_to_compare_is_refused(portal):
     _publish(portal, DAYS[:1])
-    assert _refusal(stored=_rows(DAYS[0]).iloc[0:0]).args == ("kr_official_invalid",)
+    assert _refusal(stored=_rows(DAYS[0]).iloc[0:0]) == "kr_official_invalid"
 
 
-@real
 @pytest.mark.parametrize("reply, code, calls", [
     (_Reply(200, _ERROR_XML.format(30).encode()), "kr_official_key_rejected", 1),
     (_Reply(401, b"Unauthorized"), "kr_official_key_rejected", 1),
@@ -803,30 +864,28 @@ def test_a_day_without_any_neighbour_to_compare_is_refused(portal):
 ])
 def test_source_failures_are_typed_and_retries_are_bounded(portal, reply, code, calls):
     portal.script = lambda day, page: reply
-    assert _refusal().args == (code,) and len(portal.calls) == calls
+    assert _refusal() == code and len(portal.calls) == calls
 
 
-@real
 def test_rate_limit_waits_and_then_succeeds(portal):
     _publish(portal, DAYS[:1])
     replies = [_Reply(200, _ERROR_XML.format(23).encode())]
     portal.script = lambda day, page: replies.pop() if replies else None
-    assert len(_fetch(DAYS[:1])) == len(CODES)
+    assert len(_fetch(DAYS[:1])[0]) == len(CODES)
     assert kr_official.RETRY_WAITS[0] in portal.slept
 
 
-@real
 def test_calls_and_time_are_bounded(portal, monkeypatch):
     _publish(portal, DAYS[:5])
-    frame = _fetch(DAYS[:5], limits=(2, 300))
-    assert len(portal.calls) == 2 and frame.Date.nunique() == 2
-    assert frame.attrs["stopped"] == "kr_official_unavailable"
+    monkeypatch.setattr(kr_official, "PORTAL_MAX_CALLS", 2)
+    frame, stopped = _fetch(DAYS[:5])
+    assert len(portal.calls) == 2 and frame.Date.nunique() == 2 and stopped == "kr_official_unavailable"
+    monkeypatch.setattr(kr_official, "PORTAL_MAX_CALLS", 200)
     clock = iter(range(0, 10_000, 40))
     monkeypatch.setattr(kr_official.time, "monotonic", lambda: next(clock))
-    assert _fetch(DAYS[:5], limits=(200, 100)).attrs["stopped"] == "kr_official_unavailable"
+    assert _fetch(DAYS[:5], max_seconds=100)[1] == "kr_official_unavailable"
 
 
-@real
 @pytest.mark.parametrize("failure", [
     ConnectionError(f"https://apis.data.go.kr/x?serviceKey={KEY}"),
     _Reply(200, f"<html>{KEY} SECRET-BODY</html>".encode()), _Reply(500, KEY.encode()),
@@ -836,7 +895,9 @@ def test_calls_and_time_are_bounded(portal, monkeypatch):
 def test_key_address_and_body_never_reach_logs_or_the_exception_chain(portal, caplog, failure):
     caplog.set_level(logging.DEBUG)
     portal.script = lambda day, page: failure
-    error = _refusal()
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    error = caught.value
     seen, queue = [], [error]
     while queue:                                                            # 숨긴 __context__ 까지 본다
         item = queue.pop()
@@ -850,250 +911,28 @@ def test_key_address_and_body_never_reach_logs_or_the_exception_chain(portal, ca
     assert error.args[0] in execution_safety._ERROR_CODES
 
 
-# 0건: 휴장·미게시를 응답으로 가를 수 없다 ─────────────────────────────────────────
-
-@real
-def test_trailing_empty_sessions_are_unpublished_not_closed(portal, db):
-    _provisional(db)
-    _publish(portal, DAYS[:3])
-    report = kr_official.settle_year(YEAR, settle_from=DAYS[0], full=False)
-    assert report["stopped"] is None and kr_official.official_through(YEAR) == DAYS[2]
-    assert _saved()[lambda f: f.Date > DAYS[2]].Close.eq(1000.0).all()
-
-
-@real
-def test_all_empty_is_absent_and_writes_nothing(portal, db):
-    _provisional(db)
-    before = kr_db.local_path(YEAR).read_bytes()
-    report = kr_official.settle_year(YEAR, settle_from=DAYS[0], full=False)
-    assert report["absent"] is True and report["key_absent"] is False
-    assert kr_db.local_path(YEAR).read_bytes() == before
-
-
-@real
-def test_a_hole_with_later_days_stops_the_boundary_and_fails_after_publishing(portal, daily, monkeypatch):
-    _publish(portal, [DAYS[0], DAYS[1], DAYS[3]])
-    monkeypatch.setattr(kr_collector, "collect_daily", lambda: _rows(DAYS[5]))
-    with pytest.raises(kr_collector.KrCollectionError) as caught:
-        kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=DAYS[5].date())
-    assert caught.value.args == ("kr_official_gap",)
-    assert daily.uploads == [[YEAR]] and daily.status is not None
-    assert kr_official.official_through(YEAR) == DAYS[1]
-    saved = _saved()
-    assert saved[saved.Date <= DAYS[1]].Close.eq(1010.0).all()
-    assert saved[saved.Date > DAYS[1]].Close.eq(1000.0).all(), "빈 날 뒤는 받았어도 쓰지 않는다"
-
-
-@real
-def test_a_confirmed_day_that_turns_empty_is_a_gap_even_without_later_days(portal, db):
-    _provisional(db)
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:3]))
-    before = kr_db.local_path(YEAR).read_bytes()
-    with pytest.raises(kr_collector.KrCollectionError) as caught:           # 포털이 전부 0건
-        kr_official.settle_year(YEAR, settle_from=DAYS[0], full=False)
-    assert caught.value.args == ("kr_official_gap",)
-    assert kr_db.local_path(YEAR).read_bytes() == before
-
-
-@real
-def test_a_refused_day_keeps_the_days_before_it_and_the_boundary_never_goes_back(portal, db):
-    _provisional(db)
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:4]))
-    _publish(portal, DAYS[:5], close=1012.0)
-    portal.script = lambda day, page: _Reply(200, b"broken") if day == f"{DAYS[2]:%Y%m%d}" else None
-    report = kr_official.settle_year(YEAR, settle_from=DAYS[0], full=False)
-    assert report["stopped"] == "kr_official_invalid"
-    assert kr_official.official_through(YEAR) == DAYS[3]
-    saved = _saved()
-    assert saved[saved.Date.isin(DAYS[:2])].Close.eq(1012.0).all()
-
-
-def test_settling_past_the_boundary_does_not_jump_it_over_unchecked_days(db):
-    _provisional(db)
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:1]))
-    kr_official.settle_year(YEAR, settle_from=DAYS[3], official=_official(DAYS[3:5]))
-    assert kr_official.official_through(YEAR) == DAYS[0]
-    assert _saved()[lambda f: f.Date == DAYS[4]].Close.eq(1010.0).all(), "정정은 하되 경계만 그대로"
-
-
-# 키 없음 ───────────────────────────────────────────────────────────────────────
-
-@real
-def test_daily_without_a_key_publishes_provisional_and_does_not_fail(portal, daily, monkeypatch):
-    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", "")
-    monkeypatch.setattr(kr_collector, "collect_daily", lambda: _rows(DAYS[5]))
-    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=DAYS[5].date())
-    assert portal.calls == [] and daily.uploads == [[YEAR]]
-
-
-@real
-@pytest.mark.parametrize("plan", [True, False])
-def test_manual_settle_without_a_key_fails(portal, daily, monkeypatch, plan):
-    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", " ")
-    with pytest.raises(kr_collector.KrCollectionError) as caught:
-        kr_main.run_kr_settle(_settle_args(plan=plan))
-    assert caught.value.args == ("kr_official_key_absent",) and portal.calls == []
-
-
-# 매 실행 조회 범위 ───────────────────────────────────────────────────────────────
-
-def test_automatic_window_is_recent_and_manual_window_is_everything(monkeypatch):
-    monkeypatch.setattr(kr_official, "_today", lambda: date(2026, 12, 30))
-    ask = lambda through, **k: kr_official._days_to_ask(
-        2026, "2026-01-01", through and pd.Timestamp(through), **k)
-    first = ask("2026-12-10", full=False)
-    assert first[0] == date(2026, 12, 4) and first[-1] == date(2026, 12, 30)
-    assert {date(2026, 12, d) for d in (16, 17, 18, 24)} <= set(first) and len(first) == 18
-    assert date(2026, 12, 25) not in first, "휴장일은 묻지 않는다"
-    assert ask("2026-12-29", full=False) == [date(2026, 12, d) for d in (22, 23, 24, 28, 29, 30)]
-    late = ask("2026-06-01", full=False)
-    assert len(late) == 35 and late[5] == date(2026, 6, 2), "밀렸으면 오래된 날부터 나눠 받는다"
-    assert len(ask(None, full=False)) == 30
-    assert len(ask("2026-12-10", full=True)) > 230
-
-
-@real
-def test_closed_day_is_asked_directly_before_its_copy_is_dropped(portal, daily, db, monkeypatch):
-    fetch = kr_official.fetch_official_days
-    day = _with_closed_copy(db, monkeypatch)
-    monkeypatch.setattr(kr_official, "fetch_official_days", fetch)
-    _publish(portal, [DAYS[0], DAYS[1], DAYS[3]])
-    kr_main.run_kr_settle(_settle_args(drop_closed_dates=day))
-    assert f"{DAYS[2]:%Y%m%d}" in portal.asked() and DAYS[2] not in set(_saved().Date)
-
-
-@real
-@pytest.mark.parametrize("published", [[0, 1], [0, 1, 2, 3]])
-def test_closed_copy_is_kept_when_the_source_cannot_prove_it(portal, daily, db, monkeypatch, published):
-    fetch = kr_official.fetch_official_days
-    day = _with_closed_copy(db, monkeypatch)
-    monkeypatch.setattr(kr_official, "fetch_official_days", fetch)
-    _publish(portal, [DAYS[i] for i in published])                          # 뒤 날짜 미게시 / 그날이 있음
-    before = kr_db.local_path(YEAR).read_bytes()
-    with pytest.raises(kr_collector.KrCollectionError) as caught:
-        kr_main.run_kr_settle(_settle_args(drop_closed_dates=day))
-    assert caught.value.args == ("kr_closed_session_unverified",)
-    assert kr_db.local_path(YEAR).read_bytes() == before
-
-
-def test_prelisting_proof_asks_from_the_start_of_the_year(monkeypatch):
-    monkeypatch.setattr(kr_official, "_today", lambda: date(2026, 12, 30))
-    days = kr_official._days_to_ask(2026, "2026-12-01", None, full=True, keys=[("0132G0", DAYS[0])])
-    assert days[0] == date(2026, 1, 2), "하한부터만 보면 그 전에 상장된 종목을 상장 전으로 오인한다"
-
-
-# 확정분 보호 ────────────────────────────────────────────────────────────────────
-
-def test_backfill_does_not_overwrite_confirmed_days_even_when_the_source_is_down(daily, monkeypatch):
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:3]))
-    yahoo = pd.concat([_rows(d, close=990.0) for d in DAYS[1:5]], ignore_index=True)
-    monkeypatch.setattr(kr_collector, "collect_backfill", lambda *a, **k: yahoo)
-
-    def outage(year, **k):
-        raise kr_collector.KrCollectionError("kr_official_unavailable")
-    monkeypatch.setattr(kr_official, "fetch_official_days", outage)
-    with pytest.raises(kr_collector.KrCollectionError):
-        kr_main.run_kr_backfill(SimpleNamespace(dry_run=False, upload_drive=True,
-                                                start_date=DAYS[1].date().isoformat(),
-                                                end_date=DAYS[4].date().isoformat()))
-    saved = _saved()
-    assert saved[saved.Date.isin(DAYS[1:3])].Close.eq(1010.0).all()
-    assert saved[saved.Date.isin(DAYS[3:5])].Close.eq(990.0).all() and daily.uploads == [[YEAR]]
-
-
-# 2026-12 실제 상황: 경계 12-10, 12-16·17·18·24 만 틀림 ───────────────────────────────
-
-@real
-def test_first_daily_run_repairs_the_december_2026_days(portal, daily, monkeypatch):
-    from datetime import datetime, timezone
-    calendar = {d.date() for d in pd.bdate_range("2026-12-01", "2026-12-30")} - {date(2026, 12, 25)}
-    monkeypatch.setattr(krx_calendar, "session_status",
-                        lambda d: ("open", "") if d in calendar else ("closed", ""))
-    monkeypatch.setattr(config, "KR_OFFICIAL_SETTLE_FROM", "2026-12-01")
-    monkeypatch.setattr(config, "KR_OFFICIAL_MIN_YEAR", 2026)
-    monkeypatch.setattr(kr_official, "_today", lambda: date(2026, 12, 30))
-    monkeypatch.setattr(kr_official, "datetime", SimpleNamespace(
-        now=lambda tz=None: datetime(2026, 12, 30, 14, tzinfo=timezone.utc)))
-    kr_db.local_path(YEAR).unlink()
-    days = [pd.Timestamp(d) for d in sorted(calendar)]
-    wrong = [pd.Timestamp(2026, 12, d) for d in (16, 17, 18, 24)]
-    kept = dict(Dept="벤처기업부", ChangeCode="2", Changes=-10.0, ChangesRatio=-0.98,
-                Rank=pd.array([1] * len(CODES), dtype="Int64"))         # 시총이 모두 같다
-    stored = [_rows(d, close=1004.0 if d in wrong else 1010.0, volume=80 if d in wrong else 120).assign(**kept)
-              for d in days[:-1]]
-    kr_db.save_year(pd.concat(stored), 2026, file_metadata={kr_official.META_THROUGH: b"2026-12-10",
-                                                            kr_official.META_SOURCE: b"FinanceData/marcap"})
-    _publish(portal, days[:-1])                                              # 오늘은 아직 0건
-    settle, reports = kr_official.settle_year, []
-    monkeypatch.setattr(kr_official, "settle_year", lambda *a, **k: reports.append(settle(*a, **k)) or reports[-1])
-    today = _rows(days[-1], close=1004.0).assign(**kept)
-    monkeypatch.setattr(kr_collector, "collect_daily", lambda: today)
-    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=date(2026, 12, 30))
-    assert reports[0]["changed_dates"] == [d.date().isoformat() for d in wrong]
-    assert reports[0]["rows_replaced"] == 4 * len(CODES) and reports[0]["rows_added"] == 0
-    saved = kr_db.load_year(2026, strict=True)
-    assert saved[saved.Date < days[-1]].Close.eq(1010.0).all() and saved.Dept.eq("벤처기업부").all()
-    assert saved[saved.Date < days[-1]].ChangeCode.eq("2").all()
-    assert kr_official.official_through(2026) == pd.Timestamp("2026-12-29")
-    assert len(portal.asked()) == 18 and daily.uploads == [[2026]]
-
-
-def test_only_the_steps_that_settle_receive_the_key():
-    holders = []
-    for path in sorted((Path(config.__file__).parent / ".github" / "workflows").glob("*.yml")):
-        head, *steps = path.read_text(encoding="utf-8").split("\n      - ")
-        assert "DATA_GO_KR" not in head, "워크플로·잡 전체 env 로 넘기지 않는다"
-        holders += [(path.name, step.splitlines()[0]) for step in steps if "secrets.DATA_GO_KR_SERVICE_KEY" in step]
-    assert holders == [("kr-backfill.yml", "name: KR Backfill"), ("kr-daily.yml", "name: KR Daily Snapshot")]
-
-
-# ── 검토 후속 (2026-12-30) ───────────────────────────────────────────────────────
-
-@pytest.mark.parametrize("kind", ["keys", "dates"])
-def test_days_fetched_only_as_drop_evidence_do_not_move_the_boundary(daily, db, monkeypatch, kind):
-    """하한 앞의 날은 삭제 근거로 받았을 뿐 정정하지 않았다 — 확정으로 세면 틀린 값이 영영 남는다."""
-    if kind == "keys":
-        drops = dict(drop_prelisting_keys=_with_prelisting_rows(db, monkeypatch))
-    else:
-        drops = dict(drop_closed_dates=_with_closed_copy(db, monkeypatch))
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:1]))
-    kr_main.run_kr_settle(_settle_args(start_date=DAYS[3].date().isoformat(), **drops))
-    assert kr_official.official_through(YEAR) == DAYS[0]
-    assert _saved()[lambda f: f.Date == DAYS[1]].Close.ne(1010.0).all(), "하한 앞은 정정하지 않았다"
-
-
-def test_boundary_stays_when_nothing_on_or_after_the_floor_was_received(db):
-    _provisional(db)
-    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:1]))
-    kr_official.settle_year(YEAR, settle_from=DAYS[4], official=_official(DAYS[:3]))
-    assert kr_official.official_through(YEAR) == DAYS[0]
-
-
-@real
 def test_a_slowly_shrinking_source_is_refused_against_the_stored_neighbours(portal):
     for i, day in enumerate(DAYS[1:5], start=1):                            # 날마다 약 4%씩 준다
         _publish(portal, [day], codes=CODES[:150 - 6 * i])
-    frame = _fetch(DAYS[1:5], stored=_rows(DAYS[0]))
-    assert frame.attrs["stopped"] == "kr_official_invalid" and set(frame.Date) == {DAYS[1]}
+    frame, stopped = _fetch(DAYS[1:5], stored=_rows(DAYS[0]))
+    assert stopped == "kr_official_invalid" and set(frame.Date) == {DAYS[1]}
 
 
-@real
 @pytest.mark.parametrize("missing, volume, accepted", [(2, 100, False), (1, 100, True), (2, 0, True)])
 def test_a_day_missing_stocks_that_traded_is_refused(portal, missing, volume, accepted):
     stored = pd.concat([_rows(d) for d in DAYS[:2]], ignore_index=True)
     stored.loc[stored.Code.isin(CODES[:missing]), "Volume"] = volume
     _publish(portal, DAYS[:1], codes=CODES[missing:])                       # 150종목의 1% = 1.5
     if accepted:
-        assert len(_fetch(DAYS[:1], stored=stored)) == 150 - missing
+        assert len(_fetch(DAYS[:1], stored=stored)[0]) == 150 - missing
     else:
-        assert _refusal(stored=stored).args == ("kr_official_invalid",)
+        assert _refusal(stored=stored) == "kr_official_invalid"
 
 
 def _nodata(body):
     return _Reply(200, json.dumps({"response": {"header": {"resultCode": "03"}, **body}}).encode())
 
 
-@real
 @pytest.mark.parametrize("body, empty", [
     ({}, True), ({"body": {"totalCount": 0, "items": ""}}, True),
     ({"body": {"totalCount": 5, "items": ""}}, False),
@@ -1103,14 +942,239 @@ def _nodata(body):
 def test_nodata_is_empty_only_when_nothing_came_with_it(portal, body, empty):
     portal.script = lambda day, page: _nodata(body)
     if empty:
-        with pytest.raises(kr_official.OfficialAbsent):
-            _fetch(DAYS[:1])
+        assert _fetch(DAYS[:1]) == (None, None)
     else:
-        assert _refusal().args == ("kr_official_invalid",)
+        assert _refusal() == "kr_official_invalid"
 
+
+# 언제 예비로 넘어가는가 ──────────────────────────────────────────────────────────
+
+def _marcap(monkeypatch, frame):
+    """marcap 대역. None 이면 404, 예외면 그대로 던진다."""
+    def fetch(year, **k):
+        if frame is None:
+            raise kr_official.OfficialAbsent()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+    monkeypatch.setattr(kr_official, "fetch_official_year", fetch)
+
+
+def _source():
+    return kr_db.file_metadata(YEAR)[kr_official.META_SOURCE].decode()
+
+
+def _daily_run(monkeypatch, day=DAYS[5], **values):
+    monkeypatch.setattr(kr_collector, "collect_daily", lambda: _rows(day, **values))
+    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=day.date())
+
+
+@pytest.mark.parametrize("through", [1, 4])                                  # 뒤처짐 3거래일 / 0거래일
+def test_fresh_marcap_never_calls_the_portal(portal, monkeypatch, caplog, through):
+    caplog.set_level(logging.INFO)
+    _publish(portal, DAYS, close=1500.0)
+    _marcap(monkeypatch, _official(DAYS[:through + 1]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert portal.calls == [] and _source() == "FinanceData/marcap"
+    assert kr_official.official_through(YEAR) == DAYS[through]
+    [settled] = [r for r in caplog.records if r.msg == "kr_official_settled"]
+    assert settled.public_metrics["kr_source"] == "official_marcap"
+
+
+def test_missing_marcap_is_filled_from_the_day_after_the_boundary(portal, daily, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:2]))
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, None)
+    _daily_run(monkeypatch)
+    assert portal.asked() == [f"{d:%Y%m%d}" for d in DAYS[2:]], "확정된 날은 다시 묻지 않는다"
+    saved = _saved()
+    assert saved[saved.Date <= DAYS[1]].Close.eq(1010.0).all()
+    assert saved[saved.Date.isin(DAYS[2:5])].Close.eq(1012.0).all()
+    assert saved[saved.Date == DAYS[5]].Close.eq(1000.0).all(), "게시 전인 오늘은 잠정값"
+    assert kr_official.official_through(YEAR) == DAYS[4] and _source() == kr_official.PORTAL_SOURCE_NAME
+    settled = [r for r in caplog.records if r.msg == "kr_official_settled"][-1]
+    assert settled.public_metrics["kr_source"] == "official_datago"
+    assert daily.uploads == [[YEAR]]
+
+
+def test_stale_marcap_keeps_its_days_and_the_portal_fills_the_rest(portal, monkeypatch, tmp_path):
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, _official(DAYS[:1]))                                # 최신 DAYS[4] 보다 4거래일 뒤처짐
+    path = tmp_path / "r.json"
+    kr_main.run_kr_settle(_settle_args(report=str(path)))
+    saved = _saved()
+    assert saved[saved.Date == DAYS[0]].Close.eq(1010.0).all() and saved[saved.Date > DAYS[0]].Close.eq(1012.0).all()
+    assert f"{DAYS[0]:%Y%m%d}" not in portal.asked()
+    assert kr_official.official_through(YEAR) == DAYS[4] and _source() == kr_official.PORTAL_SOURCE_NAME
+    [report] = _read_report(path)
+    assert report["source"] == "official_marcap_datago"
+    # 다음 실행: 경계 뒤만 묻고, 이미 채운 날을 '초과' 로 세거나 다시 쓰지 않는다
+    before, portal.calls[:] = kr_db.local_path(YEAR).read_bytes(), []
+    kr_main.run_kr_settle(_settle_args(report=str(path)))
+    [report] = _read_report(path)
+    assert portal.asked() == [f"{d:%Y%m%d}" for d in DAYS[5:]]
+    assert kr_db.local_path(YEAR).read_bytes() == before
+    kr_db.save_year(_rows(DAYS[5]), YEAR)
+    _publish(portal, DAYS[5:6], close=1012.0)
+    kr_main.run_kr_settle(_settle_args(report=str(path)))
+    [report] = _read_report(path)
+    assert report["changed_dates"] == [DAYS[5].date().isoformat()]
+    assert report["reconcile"]["extra_dates"] == [] and report["reconcile"]["extra_rows"] == 0
+
+
+@pytest.mark.parametrize("problem", ["invalid", "unavailable", "implausible"])
+def test_rejected_or_unreachable_marcap_does_not_switch(portal, daily, monkeypatch, problem):
+    _publish(portal, DAYS[:5])
+    before = _saved()
+    _marcap(monkeypatch, _official(DAYS[:1], close=5000.0) if problem == "implausible"
+            else kr_collector.KrCollectionError(f"kr_official_{problem}"))
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        _daily_run(monkeypatch)
+    assert caught.value.args[0] == ("kr_official_unavailable" if problem == "unavailable" else "kr_official_invalid")
+    saved = _saved()
+    pd.testing.assert_frame_equal(saved[saved.Date < DAYS[5]].reset_index(drop=True), before, check_dtype=False)
+    assert daily.uploads == [[YEAR]], "잠정분은 게시된다"
+    if problem != "implausible":
+        assert portal.calls == []
+
+
+@pytest.mark.parametrize("marcap", ["missing", "stale"])
+def test_without_a_key_nothing_changes(portal, daily, monkeypatch, marcap):
+    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", " ")
+    _marcap(monkeypatch, None if marcap == "missing" else _official(DAYS[:1]))
+    _daily_run(monkeypatch)
+    assert portal.calls == [] and daily.uploads == [[YEAR]]
+    assert kr_official.official_through(YEAR) == (None if marcap == "missing" else DAYS[0])
+    kr_main.run_kr_settle(_settle_args())                                    # 수동도 조용히 끝난다(전과 같다)
+    monkeypatch.setattr(kr_official, "STALE_AFTER_SESSIONS", 3)
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        _daily_run(monkeypatch)
+    assert caught.value.args == ("kr_official_stale",)
+
+
+def test_returning_marcap_wins_once_and_then_nothing_is_written(portal, monkeypatch):
+    """두 원천의 값이 달라도 번갈아 덮어쓰지 않는다."""
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, None)
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert _saved().Close.eq(1012.0).all()
+    _marcap(monkeypatch, _official(DAYS[:3]))                                # 돌아왔지만 아직 뒤처짐
+    report = kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    saved = _saved()
+    assert report["changed_dates"] == [d.date().isoformat() for d in DAYS[:3]]
+    assert saved[saved.Date <= DAYS[2]].Close.eq(1010.0).all() and saved[saved.Date > DAYS[2]].Close.eq(1012.0).all()
+    assert kr_official.official_through(YEAR) == DAYS[4], "경계가 뒤로 가지 않는다"
+    before = kr_db.local_path(YEAR).read_bytes()
+    for marcap in (_official(DAYS[:3]), None, _official(DAYS[:3]), _official(DAYS[:1])):   # 나왔다 사라졌다 해도
+        _marcap(monkeypatch, marcap)
+        assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["written"] is False
+    assert kr_db.local_path(YEAR).read_bytes() == before
+    kr_db.save_year(_rows(DAYS[5]), YEAR)
+    _marcap(monkeypatch, _official(DAYS[:6]))                                # 따라잡음
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert _saved().Close.eq(1010.0).all() and _source() == "FinanceData/marcap"
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["written"] is False
+
+
+def test_marcap_that_shrinks_does_not_hand_its_days_to_the_portal(portal, monkeypatch):
+    _marcap(monkeypatch, _official(DAYS[:4]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, _official(DAYS[:1]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    saved = _saved()
+    assert saved[saved.Date <= DAYS[3]].Close.eq(1010.0).all() and saved[saved.Date == DAYS[4]].Close.eq(1012.0).all()
+
+
+# 포털이 막혔을 때 ───────────────────────────────────────────────────────────────
+
+def test_a_hole_stops_the_boundary_and_fails_after_publishing(portal, daily, monkeypatch):
+    _publish(portal, [DAYS[0], DAYS[1], DAYS[3]])
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        _daily_run(monkeypatch)
+    assert caught.value.args == ("kr_official_gap",)
+    assert daily.uploads == [[YEAR]] and daily.status is not None
+    saved = _saved()
+    assert kr_official.official_through(YEAR) == DAYS[1] and saved[saved.Date <= DAYS[1]].Close.eq(1010.0).all()
+    assert saved[saved.Date > DAYS[1]].Close.eq(1000.0).all(), "빈 날 뒤는 받았어도 쓰지 않는다"
+
+
+@pytest.mark.parametrize("problem", ["broken", "implausible"])
+def test_portal_trouble_does_not_block_what_marcap_gave(portal, daily, monkeypatch, problem):
+    _publish(portal, DAYS[:5], close=5000.0)
+    if problem == "broken":
+        portal.script = lambda day, page: _Reply(200, b"broken")
+    _marcap(monkeypatch, _official(DAYS[:1]))
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        _daily_run(monkeypatch)
+    assert caught.value.args == ("kr_official_invalid",) and daily.uploads == [[YEAR]]
+    saved = _saved()
+    assert saved[saved.Date == DAYS[0]].Close.eq(1010.0).all() and saved[saved.Date > DAYS[0]].Close.eq(1000.0).all()
+    assert kr_official.official_through(YEAR) == DAYS[0] and _source() == "FinanceData/marcap"
+
+
+def test_nothing_published_yet_is_absent_and_writes_nothing(portal):
+    before = kr_db.local_path(YEAR).read_bytes()
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["absent"] is True
+    assert kr_db.local_path(YEAR).read_bytes() == before
+
+
+def test_a_later_floor_does_not_jump_the_boundary_over_unchecked_days(portal):
+    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:1]))
+    _publish(portal, DAYS[:5], close=1012.0)
+    kr_official.settle_year(YEAR, settle_from=DAYS[3])
+    assert kr_official.official_through(YEAR) == DAYS[0] and _source() == "FinanceData/marcap"
+    assert _saved()[lambda f: f.Date == DAYS[4]].Close.eq(1012.0).all()
+
+
+def test_one_run_fills_a_bounded_number_of_days_oldest_first(portal, monkeypatch):
+    monkeypatch.setattr(kr_official, "PORTAL_MAX_SESSIONS", 2)
+    _publish(portal, DAYS[:5])
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert portal.asked() == [f"{d:%Y%m%d}" for d in DAYS[:2]] and kr_official.official_through(YEAR) == DAYS[1]
+
+
+@pytest.mark.parametrize("drops, code", [
+    (dict(drop_closed_dates=DAYS[2].date().isoformat()), "kr_closed_session_unverified"),
+    (dict(drop_prelisting_keys=f"{CODES[0]}:{DAYS[2].date().isoformat()}"), "kr_prelisting_row_unverified")])
+def test_rows_are_never_dropped_on_the_portals_word(portal, drops, code):
+    _publish(portal, DAYS[:5])
+    before = kr_db.local_path(YEAR).read_bytes()
+    with pytest.raises(kr_collector.KrCollectionError) as caught:
+        kr_main.run_kr_settle(_settle_args(**drops))
+    assert caught.value.args == (code,) and kr_db.local_path(YEAR).read_bytes() == before
+
+
+# 확정된 날을 잠정값이 덮는가 ──────────────────────────────────────────────────────
+
+def _backfill(monkeypatch, days):
+    yahoo = pd.concat([_rows(d, close=990.0) for d in days], ignore_index=True)
+    monkeypatch.setattr(kr_collector, "collect_backfill", lambda *a, **k: yahoo)
+    kr_main.run_kr_backfill(SimpleNamespace(dry_run=False, upload_drive=True, start_date=days[0].date().isoformat(),
+                                            end_date=days[-1].date().isoformat()))
+
+
+def test_days_the_portal_confirmed_are_not_overwritten(portal, monkeypatch):
+    _publish(portal, DAYS[:4])
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    _backfill(monkeypatch, DAYS[1:5])
+    saved = _saved()
+    assert saved[saved.Date <= DAYS[3]].Close.eq(1010.0).all() and saved[saved.Date == DAYS[4]].Close.eq(990.0).all()
+    _daily_run(monkeypatch, DAYS[3], close=999.0)                            # 원천이 지난 세션을 다시 줌
+    assert _saved()[lambda f: f.Date == DAYS[3]].Close.eq(1010.0).all()
+
+
+def test_with_marcap_the_backfill_rows_pass_through_unfiltered(portal, monkeypatch):
+    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=_official(DAYS[:4]))
+    frame = _rows(DAYS[1])
+    assert kr_official.without_portal_confirmed(frame) is frame
+
+
+# 1월: 두 연도 ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture
-def january(daily, monkeypatch):
+def january(portal, daily, monkeypatch):
     """1월 첫 주 kr-daily: 전년도 12월 거래일 15개는 잠정, 올해는 막 시작."""
     december = list(pd.bdate_range(f"{YEAR}-12-01", periods=15))
     today = pd.bdate_range(f"{YEAR + 1}-01-04", periods=1)[0]
@@ -1127,7 +1191,7 @@ def january(daily, monkeypatch):
 
     def run(official):
         monkeypatch.setattr(kr_collector, "collect_daily", lambda: _rows(today))
-        monkeypatch.setattr(kr_official, "fetch_official_days", official)
+        monkeypatch.setattr(kr_official, "fetch_official_year", official)
         kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=today.date())
     return SimpleNamespace(run=run, december=december, same=same)
 
@@ -1152,14 +1216,29 @@ def test_january_does_not_alarm_when_last_year_was_verified_equal(january, daily
     assert kr_official.official_through(YEAR) == january.december[0]
 
 
+def test_january_without_a_key_watches_only_this_year(january, monkeypatch):
+    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", "")
+    january.run(_absent)                                                     # 예비를 만들기 전과 같다
+
+
 def test_two_years_share_one_time_limit(january, monkeypatch):
     clock, seconds = [0.0], []
     monkeypatch.setattr(kr_official.time, "monotonic", lambda: clock[0])
 
-    def slow(year, *, limits, **k):
-        seconds.append(limits[1])
+    def slow(days, *, stored, max_seconds):
+        seconds.append(max_seconds)
         clock[0] += 400
-        raise kr_collector.KrCollectionError("kr_official_unavailable")
+        return None, "kr_official_unavailable"
+    monkeypatch.setattr(kr_official, "fetch_official_days", slow)
     with pytest.raises(kr_collector.KrCollectionError):
-        january.run(slow)
+        january.run(_absent)
     assert seconds == [480, 80]
+
+
+def test_only_the_steps_that_settle_receive_the_key():
+    holders = []
+    for path in sorted((Path(config.__file__).parent / ".github" / "workflows").glob("*.yml")):
+        head, *steps = path.read_text(encoding="utf-8").split("\n      - ")
+        assert "DATA_GO_KR" not in head, "워크플로·잡 전체 env 로 넘기지 않는다"
+        holders += [(path.name, step.splitlines()[0]) for step in steps if "secrets.DATA_GO_KR_SERVICE_KEY" in step]
+    assert holders == [("kr-backfill.yml", "name: KR Backfill"), ("kr-daily.yml", "name: KR Daily Snapshot")]
