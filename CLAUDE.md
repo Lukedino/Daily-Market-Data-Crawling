@@ -55,6 +55,7 @@ US 주식/ETF, 크립토, KR(한국) 시장 OHLC + 재무데이터를 수집해 
 | `GDRIVE_OHLC_FOLDER_ID` | `[Database] Market Crawling Data` 폴더 ID |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | GCP Service Account JSON 키 |
 | `DART_API_KEY` | DART 재무데이터 API 키 |
+| `DATA_GO_KR_SERVICE_KEY` | 공공데이터포털 인증키(금융위원회_주식시세정보) — KR 공식값 정정. `kr-daily`·`kr-backfill` 의 수집 스텝에만 넘긴다 |
 | `GDRIVE_LUKE_PICKS_FILE_ID` | US 유니버스 개인 관심종목 리스트 연동용 |
 | `TELEGRAM_TOKEN` | 워크플로우 실패 알림용 봇 토큰 (KIS-Trading과 같은 값) |
 | `TELEGRAM_CHAT_ID` | 실패 알림 수신 채팅 ID (KIS-Trading과 같은 값) |
@@ -110,7 +111,7 @@ python main.py --mode kr-backfill --start-date 2026-01-02 --end-date 2026-03-31 
 # 드라이런 (저장 없음)
 python main.py --mode kr-daily --dry-run
 
-# KR 공식값(marcap) 정정 — 계획만(운영 쓰기와 같은 검증 경로, 파일·Drive 무변경)
+# KR 공식값 정정 — 계획만(운영 쓰기와 같은 검증 경로, 파일·Drive 무변경). 하루 3회 호출이라 1년이면 약 30분
 python main.py --mode kr-settle --plan --start-date 2026-01-01 --report plan.json
 # 2026 일괄 정정(별도 승인 필요) — 검증된 휴장일 복사 행 삭제를 같은 원자 쓰기로
 python main.py --mode kr-settle --start-date 2026-01-01 --drop-closed-dates 2026-05-01,... --upload-drive
@@ -237,28 +238,44 @@ Market | MarketId | Rank | Date
 
 ## 공식값 정정 (kr-daily · kr-backfill · kr-settle)
 
-당일 fdr 스냅숏은 **잠정값**이다(거래량은 공식보다 항상 작고, 일부 가격도 다르다). 공식 원천은
-`FinanceData/marcap` 의 `data/marcap-{year}.parquet`(같은 18열 스키마, 약 2거래일 늦게 게시, 원주가 = yfinance 원가격).
-`data/kr_official.py` 가 공식 파일이 **실제로 제공한 날짜만** 정정한다:
+당일 fdr 스냅숏은 **잠정값**이다(거래량은 공식보다 항상 작고, 일부 가격도 다르다). 공식 원천은 공공데이터포털의
+**금융위원회_주식시세정보**(`GetStockSecuritiesInfoService_V3/getStockPriceInfo_V3`, 원주가, 다음 영업일 13시 이후 게시, 2020-01-02 부터,
+하루 10,000회, 공공누리 1유형 — **출처: 금융위원회, 공공데이터포털**)이다. 2026-12-30 에 사라진 `FinanceData/marcap` 에서 바꿨다.
+`data/kr_official.py` 가 원천이 **실제로 제공한 날짜만** 정정한다:
 
+- **인증키** `DATA_GO_KR_SERVICE_KEY`(인코딩된 키·원래 키 모두 가능). 요청 주소에 들어가므로 주소·예외 원문·응답 본문은 로그·예외 연쇄·알림에 싣지 않고, https 로만 부르고 리다이렉트를 따라가지 않는다.
+  키가 없으면 자동 경로는 정정만 건너뛰고(`kr_official_key_absent` 경고, 실패 아님 — 전에 원천 파일이 없던 때와 같다) 잠정 거래일이 10일을 넘으면 `kr_official_stale` 이 알린다. 수동 `kr-settle` 은 같은 코드로 실패한다. 키가 거절되면 `kr_official_key_rejected`
+- **0건은 휴장이 아니다**: 휴장일과 미게시일이 똑같이 0건으로 온다. KRX 달력(`krx_calendar`)의 거래일만 묻고, 0건이면 아직 게시 전으로 본다. 그 뒤 날짜가 게시돼 있거나 이미 확정된 날이 0건이면 `kr_official_gap`.
+  늦게 지정된 임시공휴일은 고정된 `holidays` 버전이 몰라 여기 걸린다 — 버전을 올리면 풀린다
+- **하루를 받는 조건**: 전체 건수와 받은 행 수가 같고 쪽 사이에 건수가 안 바뀜 · 요청 날짜와 행의 날짜가 같음 · 시장별 종목 수가 이웃 날과 5% 안(2026 실측 최대 1.9%) · 값이 비거나 이상하지 않음. 하나라도 어긋나면 그날을 거절(`kr_official_invalid`)
+- **앞에서부터 이어진 날까지만**: 거절·결손·장애를 만나면 거기서 멈추고, 그 앞까지는 정정·업로드한 뒤 그 코드로 실패한다. 확정 경계 `kr_official_through` 는 거래일이 빠짐없이 확인된 날까지만 나아가고 뒤로 가지 않는다
+- **매 실행 조회 범위**: 최근 확정 5거래일 + 경계 다음 날부터 최대 30거래일(오래된 순서), 하루 3회 호출, 실행당 200회·8분 상한. 평소 약 20회. 호출마다 최대 3번 시도하고 초당 제한(오류 23)은 기다렸다 다시 한다.
+  ⚠️ marcap 때는 연도 전체를 매일 다시 대조했다. 지금은 **창 밖의 확정분이 원천에서 나중에 고쳐져도 자동으로는 모른다** — 의심되면 수동 `kr-settle --plan --start-date` 로 넓게 대조한다
+- **확정분 보호**: 같은 이유로 `kr-backfill` 은 확정된 날짜의 yfinance 행을 버린다(`kr_official_dates_kept`). 확정분에 문제가 있으면 `kr-settle` 로 고친다
 - **측정값**(Open·High·Low·Close·Volume·Amount·Changes·ChangesRatio·Marcap·Stocks): 공식값. 공식이 NaN 이면 저장값 유지
-- **채움만**(Name·Dept·MarketId·Market): 저장값 우선, 비었을 때만 공식(Market 은 MarketId→KOSPI/KOSDAQ/KONEX — marcap 의 `KOSDAQ GLOBAL` 은 쓰지 않음)
-- **ChangeCode**: 저장 코드의 방향(1·4 상승 / 2·5 하락 / 3·0 보합)이 공식 Changes 부호와 맞으면 유지, 다르면 1·2·3 로
-- **Rank**: 시장 내 순위로 다시 매긴다(marcap 은 전체 시장 순위라 정의가 다름)
+- **채움만**(Name·MarketId·Market): 저장값 우선, 비었을 때만 공식. **Dept** 는 원천에 없어 늘 저장값이고, 정정이 새로 추가한 행에서는 비어 있다
+- **ChangeCode**: 저장 코드의 방향(1·4 상승 / 2·5 하락 / 3·0 보합)이 공식 Changes 부호와 맞으면 유지, 다르거나 비었으면 1·2·3 로
+- **Rank**: 시장 내 순위로 다시 매긴다
 - 공식에만 있는 행은 추가(누락 날짜·종목 복원), 우리에만 있는 행은 그대로
 - 정정 하한 `KR_OFFICIAL_SETTLE_FROM`(기본 `2026-01-01`, 사용자 결정 2026-10-10) 이전 날짜와 `KR_OFFICIAL_MIN_YEAR`(2026) 이전 연도는 건드리지 않는다 — 닫힌 2025 이하는 바이트 불변.
-  하한은 "어디까지 대조하나" 다. 매 실행 공식 연도 파일 1개(약 20MB)를 받아 하한~공식 확정 경계 전체를 메모리에서 대조하므로 marcap 이 과거 날짜를 고쳐 다시 게시해도 잡힌다. 실제 쓰기는 공식값과 다른 행뿐이다(일괄 정정 뒤 매일은 새로 게시된 1~2거래일분)
+  실제 쓰기는 공식값과 다른 행뿐이다
 - **자동 정정 모드 `KR_OFFICIAL_SETTLE_MODE`(기본 `apply` — 2026-10-13 일괄 정정·검증 뒤 전환, 그 전엔 `plan`)**: kr-daily·kr-backfill 은 plan 이면 받기·검증·계획·종목 범위 게이트까지 하고 **쓰지 않는다**(`kr_official_planned` 로그에 수치만, 공식 원천 장애도 알림 없이 로그만). 2026 일괄 정정이 승인·실행된 뒤 `apply` 로 바꾼다 — 하한 2026-01-01 인 채 apply 면 첫 kr-daily 가 30만 행을 바꾼다. 알 수 없는 값은 plan
 - **`--plan`**: `settle_year(apply=False)` 가 운영 쓰기와 같은 함수·같은 방어(대량 변경 거부)·같은 게이트(`kr_db.preview_year` → `_prepare_year`)를 거친 뒤 쓰지 않는다. `--report` JSON 에 날짜·종목 집합 대조(`reconcile`: 누락·초과 날짜/행, 중복 키, 정렬, OHLCV 불일치, 최종 행 수)
-- **휴장일 복사 행 삭제 `--drop-closed-dates`**(수동 kr-settle 만): 날짜마다 ① KRX 달력(`krx_calendar`, 수집기와 같은 출처)이 휴장 ② 공식 파일이 그 날짜 이후까지 게시됐는데 그날이 없음(게시 지연과 구분) ③ 직전 저장 거래일과 종가 99% 이상 일치 — 셋 다 만족해야 하고 하나라도 어긋나면 `kr_closed_session_unverified` 로 아무것도 안 쓴다. 정정과 한 번의 원자 쓰기로 처리하고 정정 이력 메타데이터에 `rows_dropped`·`dropped_dates` 를 남긴다. marcap 에 없다는 이유만으로는 지우지 않는다
-- **상장 전 무거래 행 삭제 `--drop-prelisting-keys CODE:YYYY-MM-DD,...`**(수동 kr-settle 만, 명시한 키만): 키마다 저장본 1행·거래량 0, 공식 파일이 그 날짜를 게시했는데 그 종목은 없음, 그 종목의 공식 첫 등장일이 그 날짜 이후 — 셋 다 만족해야 하고 아니면 `kr_prelisting_row_unverified`. 상장일 근거(KIND 상장법인 목록)는 실행 보고서에 둔다. "공식에 없는 행은 전부 삭제" 같은 일반 규칙은 두지 않는다(2026-10-10 사용자 지시)
-- **멱등**: 같은 공식 파일로 다시 돌면 추가 0·교체 0. 정정된 날짜는 이후 잠정 수집이 덮어쓰지 않는다(kr-daily 는 오늘만 쓰고, 정정은 그 뒤에 돈다)
+- **휴장일 복사 행 삭제 `--drop-closed-dates`**(수동 kr-settle 만): 날짜마다 ① KRX 달력(`krx_calendar`, 수집기와 같은 출처)이 휴장 ② 그 날짜를 원천에 직접 물어 0건이고, 그 뒤 거래일은 빠짐없이 게시돼 있음(게시 지연과 구분) ③ 직전 저장 거래일과 종가 99% 이상 일치 — 셋 다 만족해야 하고 하나라도 어긋나면 `kr_closed_session_unverified` 로 아무것도 안 쓴다. 정정과 한 번의 원자 쓰기로 처리하고 정정 이력 메타데이터에 `rows_dropped`·`dropped_dates` 를 남긴다. 0건이라는 이유만으로는 지우지 않는다
+- **상장 전 무거래 행 삭제 `--drop-prelisting-keys CODE:YYYY-MM-DD,...`**(수동 kr-settle 만, 명시한 키만): 키마다 저장본 1행·거래량 0, 공식이 그 날짜를 게시했는데 그 종목은 없음, 그 종목의 공식 첫 등장일이 그 날짜 이후(하한과 무관하게 **그해 첫 거래일부터** 받아 확인) — 셋 다 만족해야 하고 아니면 `kr_prelisting_row_unverified`. 상장일 근거(KIND 상장법인 목록)는 실행 보고서에 둔다. "공식에 없는 행은 전부 삭제" 같은 일반 규칙은 두지 않는다(2026-10-10 사용자 지시)
+- **멱등**: 같은 공식값으로 다시 돌면 추가 0·교체 0. 정정된 날짜는 이후 잠정 수집이 덮어쓰지 않는다(kr-daily 는 오늘만 쓰고, 정정은 그 뒤에 돈다)
 - 상태·이력은 parquet 스키마 메타데이터(`kr_official_through`·`kr_official_source`·`kr_settlement_log` 최근 30건) — SA 가 Drive 새 파일을 못 만들어 별도 메타 파일을 두지 않는다
 
 kr-daily 는 오늘 저장 뒤 현재 연도(1월엔 전년도도)를 정정하고, kr-backfill 은 갱신한 연도를 업로드 전에 정정한다.
-공식 원천 실패(`kr_official_unavailable`·`kr_official_invalid`)는 잠정 데이터를 **보존한 채 업로드까지 끝낸 뒤** 같은 코드로
-실패해 텔레그램이 울린다. 공식 경계 뒤 잠정 거래일이 10일을 넘으면 `kr_official_stale`. 공식 파일이 아직 없는 연도(404)는
-`kr_official_absent` 경고만. 외부 원천 이상 방어: 압축 해제 전 행 수 200만 초과·거래 있는 행의 고가<저가는 `kr_official_invalid`, 저장 종가와 5% 넘게 다른 행이 한 날짜의 20% 를 넘으면 정정 전체를 거부(`kr_official_invalid`, 2026 일괄 실측 최대 3.4%). 공개 로그 지표: `kr_official_through`·`kr_dates`·`kr_rows_added`·`kr_rows_replaced`·`kr_provisional_sessions`.
+공식 원천 실패(`kr_official_unavailable`·`kr_official_invalid`·`kr_official_gap`·`kr_official_key_rejected`)는 잠정 데이터를 **보존한 채 업로드까지 끝낸 뒤** 같은 코드로
+실패해 텔레그램이 울린다. 공식 경계 뒤 잠정 거래일이 10일을 넘으면 `kr_official_stale`. 물어본 날이 모두 게시 전이면
+`kr_official_absent` 경고만. 외부 원천 이상 방어: 거래 있는 행의 고가<저가는 `kr_official_invalid`, 저장 종가와 5% 넘게 다른 행이 한 날짜의 20% 를 넘으면 정정 전체를 거부(`kr_official_invalid`, 2026 일괄 실측 최대 3.4%). 공개 로그 지표: `kr_official_through`·`kr_dates`·`kr_rows_added`·`kr_rows_replaced`·`kr_provisional_sessions`.
+
+**포털 원천을 처음 켜는 순서(2026-12-30, 1회)** — 경계 12-10 뒤로 12-16·17·18·24 가 틀린 채 남아 있다. 넷 다 자동 창 안이라 켠 뒤 첫 `kr-daily` 가 고친다(수동 `kr-settle` 불필요). 단 자동 경로는 전년도를 1월에만 정정하므로 **2027년 1월 안에 켜야** 하고, 늦으면 아래 1·3의 수동 명령으로 고친다.
+1. PC 에서 키를 환경변수로 넣고 `python main.py --mode kr-settle --plan --start-date 2026-12-11 --report plan.json`(Drive 는 읽기만). 다른 KR 쓰기와 겹치지 않는 시간에
+2. `plan.json` 확인: `stopped` null · `changed_dates` 가 위 네 날(과 저장본에 없던 날)뿐 · `reconcile` 의 누락·초과·OHLCV 불일치 0
+3. 저장소 Secret `DATA_GO_KR_SERVICE_KEY` 등록 → 그날 밤 `kr-daily` 가 정정한다. 바로 고치려면 1의 명령에서 `--plan` 을 빼고 `--upload-drive` 를 붙인다
+4. 로그의 `kr_official_settled` 에서 `kr_official_through` 가 직전 거래일인지, 다음 날 `kr_rows_replaced` 가 하루치 안팎인지 확인
 
 ---
 
