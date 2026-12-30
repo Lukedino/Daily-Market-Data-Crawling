@@ -371,11 +371,12 @@ def _official_apply_mode() -> bool:
 
 
 def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=(), drop_keys=(),
-                           reports=None):
+                           reports=None, fetch=None):
     """게시 직전 공식값 정정. 반환: (정정으로 다시 쓴 연도, 공식 원천 실패 오류 또는 None).
 
     공식 원천을 못 받거나 형식이 틀리면 그 연도는 건드리지 않고 오류를 돌려준다 —
-    호출자는 잠정 데이터를 게시한 뒤 그 오류로 실패해 알림을 보낸다.
+    호출자는 잠정 데이터를 게시한 뒤 그 오류로 실패해 알림을 보낸다. 예비 원천이 며칠을 채우다
+    멈췄으면(report["stopped"]) 받은 데까지 정정하고 같은 방식으로 알린다.
     apply 를 주지 않으면 config.KR_OFFICIAL_SETTLE_MODE 를 따른다. 계획 모드는 쓰지 않는다.
     자동 경로는 계획 모드의 오류를 로그로만 남긴다(_automatic_official_error).
     """
@@ -384,12 +385,14 @@ def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=()
     floor = settle_from or config.KR_OFFICIAL_SETTLE_FROM
     apply = _official_apply_mode() if apply is None else apply
     settled, failure = [], None
+    budget = kr_official.Budget()          # 예비 원천의 상한은 연도마다가 아니라 합계다
     for year in sorted(set(years)):
         year_drops = [d for d in drop_dates if str(d).startswith(f"{int(year)}-")]
         year_keys = [(c, d) for c, d in drop_keys if str(d).startswith(f"{int(year)}-")]
         try:
             report = kr_official.settle_year(int(year), settle_from=floor, apply=apply,
-                                             drop_dates=year_drops, drop_keys=year_keys)
+                                             fetch=fetch, budget=budget, drop_dates=year_drops,
+                                             drop_keys=year_keys)
         except (kr_collector.KrCollectionError, kr_db_errors()) as error:
             code = getattr(error, "code", None) or (error.args[0] if len(error.args) == 1 else None)
             logger.error("kr_official_failed", extra={"failure_code": code if isinstance(code, str) else None})
@@ -399,6 +402,8 @@ def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=()
             reports.append(report)
         if report.get("written"):
             settled.append(int(year))
+        if report.get("stopped"):
+            failure = failure or kr_collector.KrCollectionError(report["stopped"])
     return settled, failure
 
 
@@ -412,11 +417,18 @@ def kr_db_errors():
     return kr_db.KrCoverageError
 
 
-def _official_staleness(year):
-    """공식 확정이 지나치게 늦으면(잠정 거래일이 한도 초과) 실패 오류를 돌려준다."""
+def _official_staleness(year, reports=()):
+    """공식 확정이 지나치게 늦으면(잠정 거래일이 한도 초과) 실패 오류를 돌려준다.
+
+    reports 는 이번 실행의 정정 결과 — 저장하지 않은 마감 연도의 확인 경계를 여기서 얻는다.
+    """
     import config
     from data import kr_official
-    pending = kr_official.provisional_sessions(year, settle_from=config.KR_OFFICIAL_SETTLE_FROM)
+    if year < config.KR_OFFICIAL_MIN_YEAR:
+        return None
+    through = next((r.get("official_through") for r in reports if r["year"] == year), None)
+    pending = kr_official.provisional_sessions(year, settle_from=config.KR_OFFICIAL_SETTLE_FROM,
+                                               through=through)
     if pending > kr_official.STALE_AFTER_SESSIONS:
         logger.error("kr_official_stale", extra={"public_metrics": {"kr_provisional_sessions": pending}})
         return kr_official.OfficialStale()
@@ -554,6 +566,7 @@ def run_kr_daily(args, today=None):
         logger.info("dry_run")
         return
 
+    import config
     from datetime import date, timedelta
     from data import kr_collector, kr_db, krx_calendar
     import pandas as pd
@@ -744,20 +757,26 @@ def run_kr_daily(args, today=None):
     #     success 로 끝나 하류 ML 이 7일 막혔다. 실패는 kr-daily.yml 텔레그램 알림으로 간다.
     _require_daily_coverage(df, coverage_reference,
                             source="yfinance_fallback" if used_fallback else "fdr_snapshot")
-    updated = kr_db.append_rows(df, ohlc_only=used_fallback)
+    from data import kr_official
+    fetch = kr_official.fetch_once()
+    updated = kr_db.append_rows(kr_official.without_confirmed(df, fetch), ohlc_only=used_fallback)
 
     # 4b. 공식값 정정(2026-10-10) — 게시 직전에 marcap 이 실제로 제공한 날짜를 공식 OHLCV 로
     #     바꾸고 빠진 종목·날짜를 채운다. 오늘 잠정 수집이 공식 날짜를 건드렸더라도 여기서
     #     되돌아가므로 게시본에는 공식값이 남는다. 1월엔 전년도 12월 잠정분도 정정한다.
+    #     marcap 이 없거나 오래됐으면 확정 경계 뒤를 예비 원천(공공데이터포털)으로 채운다.
     settle_years = [current_year]
     if today.month == 1:
         prev_year = current_year - 1
         if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
             settle_years.insert(0, prev_year)
-    settled, official_error = _settle_official_years(settle_years)
+    reports = []
+    settled, official_error = _settle_official_years(settle_years, reports=reports, fetch=fetch)
     official_error = _automatic_official_error(official_error)
     if official_error is None and _official_apply_mode():
-        official_error = _official_staleness(current_year)
+        # 예비 원천을 쓰면 1월엔 전년도 12월분이 남아도 알린다(2월부터는 자동으로 정정하지 않는다).
+        watched = settle_years if config.DATA_GO_KR_SERVICE_KEY.strip() else [current_year]
+        official_error = next(filter(None, (_official_staleness(y, reports) for y in watched)), None)
     updated = sorted(set(updated) | set(settled))
 
     # 5. Drive 업로드
@@ -850,9 +869,13 @@ def run_kr_backfill(args):
         sys.exit(1)
 
     kr_collector.validate_price_basis(df)
-    updated = kr_db.append_rows(df, ohlc_only=True)
-    # 수동 백필(yfinance)이 공식 날짜를 덮었으면 게시 전에 공식값으로 되돌린다.
-    settled, official_error = _settle_official_years(updated)
+    from data import kr_official
+    fetch = kr_official.fetch_once()
+    accepted = kr_official.without_confirmed(df, fetch)
+    updated = kr_db.append_rows(accepted, ohlc_only=True)
+    # 수동 백필(yfinance)이 공식 날짜를 덮었으면 게시 전에 공식값으로 되돌린다. 확정분뿐이라 남은 행이
+    # 없어도 정정은 돌린다 — 요청한 연도는 수집분으로 정한다.
+    settled, official_error = _settle_official_years(collected_dates.dt.year.unique().tolist(), fetch=fetch)
     official_error = _automatic_official_error(official_error)
     updated = sorted(set(updated) | set(settled))
 
@@ -865,6 +888,8 @@ def run_kr_backfill(args):
     if official_error is not None:
         raise official_error
 
+    if accepted.empty:
+        return                              # 저장한 행이 없다 — 성공한 백필로 기록하지 않는다
     # Failed publication must not be recorded as a successful backfill.
     last_date = collected_dates.max()
     status = kr_db.load_status()
@@ -1021,7 +1046,7 @@ def main():
             "financials-update: US 재무제표 + Crypto 시장 데이터 수집 / "
             "kr-daily: KR 오늘 스냅샷 수집 (FDR) / "
             "kr-backfill: KR 과거 누락 구간 수집 (yfinance) / "
-            "kr-settle: KR 잠정값을 공식 일봉(FinanceData/marcap)으로 정정 (--start-date 하한) / "
+            "kr-settle: KR 잠정값을 공식 일봉(FinanceData/marcap, 예비 공공데이터포털)으로 정정 (--start-date 하한) / "
             "sector-meta: US/Crypto 종목 메타데이터 수집 (Sector/Industry, 주 1회) / "
             "kr-index-daily: KR 지수(KOSPI·KOSDAQ) 일봉 증분 / "
             "kr-index-backfill: KR 지수 일봉 1회성 백필 (--start-date 기본 2024-01-01) / "

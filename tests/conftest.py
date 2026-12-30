@@ -15,6 +15,8 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _official_source_absent_by_default(monkeypatch, request):
+    import config
+    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", "")          # 예비 원천(포털)도 끈다
     if request.node.get_closest_marker("real_official_fetch"):
         return
     from data import kr_official
