@@ -13,12 +13,14 @@ data/kr_official.py — KR 잠정 일봉을 공식 일봉으로 정정한다 (20
 예비 원천 (2026-12-30)
   marcap 이 12-11~12-28 동안 404 로 사라져 정정이 멈춘 적이 있다. 1순위는 그대로 marcap 이고, 아래
   두 경우에만 공공데이터포털의 금융위원회_주식시세정보(공공누리 1유형, 출처표시)로 확정 경계 **다음
-  날부터** 채운다: marcap 이 404 이거나, 받았지만 저장된 최신 거래일보다 3거래일 넘게 뒤처졌을 때.
+  날부터** 채운다: marcap 이 404 이거나, 받았지만 저장된 최신 거래일(연도를 가리지 않는다)보다
+  3거래일 넘게 뒤처졌을 때.
   - marcap 이 검증에서 거절되면(오염 의심) 넘어가지 않고 실패로 드러낸다. 네트워크 장애도 같다 —
     대개 다음 실행에 풀리고, marcap 이 어디까지 왔는지 모르는 채로 원천을 바꿀 이유가 없다.
   - 인증키가 없으면 예비는 없는 것과 같다(예비를 만들기 전 동작 그대로).
   - 포털은 이미 확정된 날을 다시 묻지 않는다. marcap 이 돌아와 그 날까지 오면 marcap 값이 이긴다.
-    그래서 두 원천이 값을 번갈아 덮어쓰지 않는다.
+    그래서 두 원천이 값을 번갈아 덮어쓰지 않는다. 대신 이미 확정된 행은 잠정 수집이 덮지 못하게
+    지키고(without_confirmed), 경계는 실제로 대조한 날이 이어진 데까지만 올린다.
   - 휴장일과 미게시일이 똑같이 0건이라 KRX 달력으로 가르고, 빠짐없이 이어진 날까지만 받는다.
   - 인증키가 요청 주소에 들어간다. 주소·예외 원문·응답 본문은 로그에도 예외 연쇄에도 싣지 않는다.
 
@@ -63,16 +65,18 @@ OFFICIAL_MAX_ROWS = 2_000_000      # 한 해 약 70만 행 — 압축을 푼 뒤
 # 예비 원천(공공데이터포털) — 하루치씩 받는다.
 PORTAL_URL = "https://apis.data.go.kr/1160100/GetStockSecuritiesInfoService_V3/getStockPriceInfo_V3"
 FALLBACK_AFTER_SESSIONS = 3         # marcap 이 최신 거래일보다 이만큼 넘게 뒤처지면 예비로 채운다
-PORTAL_MAX_SESSIONS = 30            # 한 실행이 채우는 거래일 상한. 밀렸으면 오래된 날부터 나눠 받는다
+# 아래 셋은 한 실행의 합계다(두 연도를 정정해도 나눠 쓴다) — 정정이 당일 게시 앞에서 돈다.
+PORTAL_MAX_SESSIONS = 30            # 묻는 거래일 상한. 밀렸으면 오래된 날부터 나눠 받는다
 PORTAL_MAX_CALLS = 200
-PORTAL_MAX_SECONDS = 480            # 정정이 당일 게시 앞에서 돈다. 한 실행이 두 연도를 정정하면 합계다
+PORTAL_MAX_SECONDS = 480
 PAGE_ROWS, MAX_PAGES = 1000, 10     # 하루 약 2,900행 = 3쪽
 MAX_BODY_BYTES = 8 * 1024 * 1024
 RETRY_WAITS = (3, 10)               # 일시 오류·초당 제한(23) 뒤 기다리는 초 = 한 쪽을 최대 3번
 CALL_GAP_SECONDS = 0.1
 # 하루 종목 수가 이웃 날과 시장별로 이만큼 넘게 다르면 받지 않는다(2026 실측 최대 1.9%, KONEX).
 COUNT_TOLERANCE_PCT = 5.0
-# 저장본에 거래가 있는데 공식에 없는 종목이 시장별로 이만큼 넘으면 덜 게시된 날로 본다. 2026-12 실측 16일은 0건.
+# 저장본에 거래가 있는데 공식에 없거나 거래량이 빈 종목이 시장별로 이만큼 넘으면 덜 게시된 날로 본다.
+# 2026-12 실측 16일은 빠진 종목 0건. 한도 안에서 빠진 행은 잠정값으로 남고 로그에 건수를 남긴다.
 MISSING_TRADED_PCT = 1.0
 # 외부 원천이 저장본을 대량으로 바꾸려 하면 정정하지 않는다. 2026 일괄 정정 실측의 날짜별 최대
 # 비율은 3.4%(1월, 조정가→원가) — 그 몇 배인 20% 를 넘는 날이 하나라도 있으면 원천 이상으로 본다.
@@ -171,39 +175,72 @@ def fetch_official_year(year: int, *, request_get=None) -> pd.DataFrame:
     return validate_official(frame, year)
 
 
+def fetch_once():
+    """한 실행 안에서 연도 파일을 한 번만 받는 fetch. 실패도 기억했다가 같은 오류를 낸다."""
+    seen = {}
+
+    def fetch(year):
+        if year not in seen:
+            try:
+                seen[year] = fetch_official_year(year)
+            except (OfficialAbsent, KrCollectionError) as error:
+                seen[year] = error
+        if isinstance(seen[year], Exception):
+            raise seen[year]
+        return seen[year]
+    return fetch
+
+
 def _today() -> date:
     return datetime.now(timezone(timedelta(hours=9))).date()
+
+
+class Budget:
+    """한 실행이 포털에 쓸 수 있는 거래일·호출·시간. 정정하는 연도들이 함께 쓴다."""
+
+    def __init__(self):
+        self.sessions, self.calls = PORTAL_MAX_SESSIONS, PORTAL_MAX_CALLS
+        self._deadline = time.monotonic() + PORTAL_MAX_SECONDS
+
+    def seconds(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def wait(self, seconds) -> None:
+        """기한 안에 끝날 기다림만 한다."""
+        if self.seconds() <= seconds:
+            raise _Refused("kr_official_unavailable")
+        time.sleep(seconds)
 
 
 class _Client:
     """호출 수와 시간을 세면서 한 쪽씩 받는다."""
 
-    def __init__(self, key, get, max_calls, max_seconds):
+    def __init__(self, key, get, budget):
         self._key = unquote(key) if "%" in key else key     # 포털은 인코딩된 키와 원래 키를 둘 다 준다
-        self._get, self._calls_left = get, max_calls
-        self._deadline = time.monotonic() + max_seconds
+        self._get, self._budget = get, budget
 
     def _receive(self, day, page):
         """(HTTP 상태, 본문) 또는 None. 예외 원문에는 키가 든 주소가 있어 여기서 버린다."""
         params = {"serviceKey": self._key, "resultType": "json", "numOfRows": PAGE_ROWS,
                   "pageNo": page, "basDt": f"{day:%Y%m%d}"}
+        left = max(0.1, self._budget.seconds())
         try:
             with self._get(PORTAL_URL, params=params, headers={"User-Agent": "Mozilla/5.0"},
-                           timeout=(5, 30), stream=True, allow_redirects=False) as response:
+                           timeout=(min(5, left), min(30, left)), stream=True, allow_redirects=False) as response:
                 body = bytearray()
                 for chunk in response.iter_content(1 << 16):
                     body.extend(chunk)
-                    if len(body) > MAX_BODY_BYTES or time.monotonic() > self._deadline:
+                    if len(body) > MAX_BODY_BYTES or self._budget.seconds() <= 0:
                         return None
                 return response.status_code, bytes(body)
         except Exception:
             return None
 
     def _once(self, day, page):
-        if self._calls_left <= 0 or time.monotonic() > self._deadline:
+        if self._budget.calls <= 0:
             raise _Refused("kr_official_unavailable")
-        self._calls_left -= 1
-        time.sleep(CALL_GAP_SECONDS)
+        self._budget.wait(CALL_GAP_SECONDS)
+        self._budget.calls -= 1
         received = self._receive(day, page)
         if received is None:
             raise _Refused("kr_official_unavailable", retry=True)
@@ -232,7 +269,7 @@ class _Client:
             except _Refused as refused:
                 if not refused.retry:
                     raise
-            time.sleep(wait)
+            self._budget.wait(wait)
         return self._once(day, page)
 
 
@@ -323,31 +360,42 @@ def _count_is_usual(frame: pd.DataFrame, usual: dict) -> bool:
         for market in usual.keys() | now.keys())
 
 
+def _missing_traded(frame: pd.DataFrame, stored: pd.DataFrame) -> pd.DataFrame:
+    """frame 의 날짜에 저장본에서는 거래됐는데 공식에 없거나 거래량이 0·빈 칸인 행.
+
+    잠정 거래량은 마감 전 누적이라 공식보다 적을 수는 있어도, 거래된 종목이 공식에서 0 일 수는 없다.
+    """
+    traded = stored.loc[stored["Date"].isin(set(frame["Date"]))
+                        & pd.to_numeric(stored["Volume"], errors="coerce").gt(0), ["Code", "Date", "Market"]]
+    seen = pd.MultiIndex.from_frame(frame.loc[frame["Volume"].gt(0), ["Code", "Date"]])
+    return traded[~pd.MultiIndex.from_arrays([traded["Code"].astype(str), traded["Date"]]).isin(seen)]
+
+
 def _is_complete(frame: pd.DataFrame, previous: Optional[pd.DataFrame], stored: pd.DataFrame,
                  day: date) -> bool:
     """덜 게시된 날이 아닌가. 직전에 받은 날만 보면 조금씩 줄어드는 응답이 이어져 통과하므로
-    저장본의 이웃 날과도 비교하고, 그날 저장본에서 거래된 종목이 공식에 빠졌는지도 본다."""
+    저장본의 이웃 날과도 비교하고, 그날 저장본에서 거래된 종목이 공식에도 거래로 있는지 본다."""
     usual = _usual_counts(stored, day)
     if not _count_is_usual(frame, usual):
         return False
     if previous is not None and not _count_is_usual(frame, previous["Market"].value_counts().to_dict()):
         return False
-    traded = stored[stored["Date"].eq(pd.Timestamp(day)) & pd.to_numeric(stored["Volume"], errors="coerce").gt(0)]
-    missing = traded.loc[~traded["Code"].astype(str).isin(frame["Code"]), "Market"].value_counts()
+    missing = _missing_traded(frame, stored)["Market"].value_counts()
     return all(count * 100 <= usual.get(market, 0) * MISSING_TRADED_PCT for market, count in missing.items())
 
 
-def fetch_official_days(days, *, stored: pd.DataFrame, max_seconds=PORTAL_MAX_SECONDS,
-                        request_get=None):
+def fetch_official_days(days, *, stored: pd.DataFrame, budget: Optional[Budget] = None, request_get=None):
     """예비 원천에서 days(거래일, 오름차순)를 하루씩 받는다. 반환: (프레임 또는 None, 멈춘 이유 코드).
 
     앞에서부터 거래일이 빠짐없이 이어진 만큼만 돌려준다. 거래일인데 0건이면 아직 게시 전이고,
-    그 뒤 날짜가 게시돼 있으면 결손(kr_official_gap)이다.
+    그 뒤 날짜가 게시돼 있으면 결손(kr_official_gap)이다. 대량 변경 방어도 날마다 한다 — 나쁜 하루가
+    앞의 정상인 날까지 버리게 하지 않는다. budget 의 거래일이 다하면 거기까지만 묻는다(실패가 아니다).
     """
-    client = _Client(config.DATA_GO_KR_SERVICE_KEY.strip(), request_get or requests.get,
-                     PORTAL_MAX_CALLS, max_seconds)
+    budget = budget or Budget()
+    client = _Client(config.DATA_GO_KR_SERVICE_KEY.strip(), request_get or requests.get, budget)
     frames, waiting, stopped = [], False, None
-    for day in days:
+    for day in days[:budget.sessions]:
+        budget.sessions -= 1
         try:
             frame = _day(client, day)
             if frame is None:
@@ -357,8 +405,10 @@ def fetch_official_days(days, *, stored: pd.DataFrame, max_seconds=PORTAL_MAX_SE
                 raise _Refused("kr_official_gap")
             if not _is_complete(frame, frames[-1] if frames else None, stored, day):
                 raise _Refused("kr_official_invalid")
+            _require_plausible(frame.merge(stored[stored["Date"].eq(pd.Timestamp(day))], how="left",
+                                           on=["Code", "Date"], suffixes=("", "_s")))
             frames.append(frame)
-        except _Refused as refused:
+        except (_Refused, KrCollectionError) as refused:
             stopped = refused.code
         if stopped:
             logger.error("kr_official_failed", extra={
@@ -367,39 +417,42 @@ def fetch_official_days(days, *, stored: pd.DataFrame, max_seconds=PORTAL_MAX_SE
     return (pd.concat(frames, ignore_index=True) if frames else None), stopped
 
 
-def _fill_from_portal(year: int, stored: pd.DataFrame, marcap_through, confirmed, *, settle_from, max_seconds):
+def _fill_from_portal(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *,
+                      settle_from, budget):
     """marcap 이 없거나 오래됐을 때만 확정 경계 다음 날부터 포털로 받는다. 반환은 위와 같다."""
     if not config.DATA_GO_KR_SERVICE_KEY.strip() or stored.empty:
         return None, None
-    if marcap_through is not None:
+    if marcap is not None and not marcap.empty:
         # 경계가 아니라 marcap 의 마지막 날로 잰다 — 포털이 경계를 올렸다고 marcap 이 새로워진 것이 아니다.
-        behind = krx_calendar.trading_days((marcap_through + pd.Timedelta(days=1)).date(),
-                                           stored["Date"].max().date())
+        # 최신 거래일은 모든 연도에서 찾는다. 전년도 파일 안에서만 재면 연말 며칠이 1월 내내 남는다.
+        latest = max(stored["Date"].max().date(), kr_db.get_last_date() or date.min)
+        behind = krx_calendar.trading_days((marcap["Date"].max() + pd.Timedelta(days=1)).date(), latest)
         if len(behind) <= FALLBACK_AFTER_SESSIONS:
             return None, None
     first = max(pd.Timestamp(year, 1, 1), pd.Timestamp(settle_from))
     if confirmed is not None:
         first = max(first, confirmed + pd.Timedelta(days=1))
-    days = krx_calendar.trading_days(first.date(), min(date(year, 12, 31), _today()))[:PORTAL_MAX_SESSIONS]
-    frame, stopped = fetch_official_days(days, stored=stored, max_seconds=max_seconds)
-    if frame is not None:
-        try:
-            plan_settlement(stored, frame, settle_from=settle_from)       # 대량 변경 방어
-        except KrCollectionError as error:                                # marcap 몫의 정정까지 막지 않는다
-            frame, stopped = None, error.code
+    days = krx_calendar.trading_days(first.date(), min(date(year, 12, 31), _today()))
+    if not days:
+        return None, None
+    if marcap is not None:
+        plan_settlement(stored, marcap, settle_from=settle_from)     # 거절될 marcap 이면 묻기 전에 실패한다
+    frame, stopped = fetch_official_days(days, stored=stored, budget=budget)
     logger.warning("kr_official_fallback_used", extra={"public_metrics": {
-        "kr_dates": 0 if frame is None else int(frame["Date"].nunique()), "kr_source": "official_datago"}})
+        "kr_dates": 0 if frame is None else int(frame["Date"].nunique()), "kr_source": "official_datago",
+        "kr_missing_traded": 0 if frame is None else len(_missing_traded(frame, stored))}})
     return frame, stopped
 
 
-def _confirmed_through(year: int, through, portal: pd.DataFrame):
-    """포털이 올린 확정 경계. 기존 경계 다음 거래일부터 빠짐없이 이어진 날까지만 나아간다.
+def _confirmed_through(year: int, through, checked: pd.Series):
+    """예비를 쓴 실행의 확정 경계. 저장된 경계 다음 거래일부터, 이번에 대조한 날짜(checked — marcap 과
+    포털 모두, 하한 이후만)가 빠짐없이 이어진 데까지만 나아간다.
 
     수동 실행의 하한이 경계보다 한참 뒤면 그 사이가 비므로 경계는 그대로다.
     """
     first = (through + pd.Timedelta(days=1) if through is not None
              else max(pd.Timestamp(year, 1, 1), pd.Timestamp(config.KR_OFFICIAL_SETTLE_FROM)))
-    have = set(portal["Date"])
+    have = set(checked)
     for day in krx_calendar.trading_days(first.date(), max(have).date()):
         if pd.Timestamp(day) not in have:
             break
@@ -407,23 +460,45 @@ def _confirmed_through(year: int, through, portal: pd.DataFrame):
     return through
 
 
-def without_portal_confirmed(frame: pd.DataFrame) -> pd.DataFrame:
-    """포털이 경계를 올린 동안에는 확정된 날짜의 잠정·yfinance 행을 버린다.
+def without_confirmed(frame: pd.DataFrame, fetch) -> pd.DataFrame:
+    """잠정·yfinance 행 가운데 이미 저장된 확정 행을 덮는데 이번 marcap 이 되돌려 줄 수 없는 것을 버린다.
 
-    marcap 이 있으면 매 실행 연도 전체를 대조해 덮인 날을 되돌리므로 필요 없다(아무것도 안 뺀다).
-    포털은 확정된 날을 다시 묻지 않아, 덮이면 marcap 이 돌아올 때까지 틀린 값이 확정으로 남는다.
+    marcap 이 그 날을 주면 게시 전 전체 대조가 되돌리므로 아무것도 안 뺀다(예비를 만들기 전과 같다).
+    포털은 확정된 날을 다시 묻지 않아, 한 번 덮이면 틀린 값이 확정으로 남는다 — 경계를 marcap 이
+    올렸어도 이번 실행부터 marcap 이 없으면 마찬가지다. 저장본에 없던 행과 하한 이전은 막지 않는다.
+    인증키가 없으면 예비도 없으므로 거르지 않는다. fetch 는 정정과 함께 쓰는 fetch_once() 다.
     """
-    dates = pd.to_datetime(frame["Date"])
-    kept = pd.Series(True, index=frame.index)
-    for year in dates.dt.year.unique():
-        through = official_through(int(year))
-        if through is not None and _raised_by_portal(int(year)):
-            kept &= ~(dates.dt.year.eq(year) & dates.le(through))
-    if kept.all():
+    if not config.DATA_GO_KR_SERVICE_KEY.strip():
+        return frame
+    dates = pd.to_datetime(frame["Date"]).dt.normalize()
+    covered = pd.Series(False, index=frame.index)
+    for year in map(int, dates.dt.year.unique()):
+        through = official_through(year)
+        if through is None:
+            continue
+        rows = dates.dt.year.eq(year) & dates.le(through) & dates.ge(pd.Timestamp(config.KR_OFFICIAL_SETTLE_FROM))
+        if not rows.any():
+            continue
+        stored = kr_db.load_year(year, strict=True)
+        keys = pd.MultiIndex.from_arrays([stored["Code"].astype(str), stored["Date"]])
+        rows &= pd.MultiIndex.from_arrays([frame["Code"].astype(str), dates]).isin(keys)
+        if rows.any():
+            covered |= rows & ~dates.isin(_restorable_dates(year, stored, fetch))
+    if not covered.any():
         return frame
     logger.warning("kr_official_dates_kept", extra={"public_metrics": {
-        "kr_dates": int(dates[~kept].nunique())}})
-    return frame[kept]
+        "kr_dates": int(dates[covered].nunique())}})
+    return frame[~covered]
+
+
+def _restorable_dates(year: int, stored: pd.DataFrame, fetch) -> set:
+    """이번 실행의 marcap 이 공식값으로 되돌려 줄 날짜. 없거나 거절될 파일이면 비어 있다."""
+    try:
+        official = fetch(year)
+        plan_settlement(stored, official, settle_from=config.KR_OFFICIAL_SETTLE_FROM)
+    except (OfficialAbsent, KrCollectionError):
+        return set()
+    return set(official["Date"])
 
 
 def validate_official(frame: pd.DataFrame, year: int) -> pd.DataFrame:
@@ -696,15 +771,16 @@ def reconcile(final: pd.DataFrame, official: pd.DataFrame, *, settle_from, unask
 
 
 def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = None,
-                fetch=None, apply: bool = True, max_seconds=PORTAL_MAX_SECONDS, drop_dates=(),
-                drop_keys=()) -> dict:
+                fetch=None, apply: bool = True, budget: Optional[Budget] = None,
+                drop_dates=(), drop_keys=()) -> dict:
     """저장본 한 연도를 공식값으로 정정한다. 공식 원천이 준 날이 없으면 아무것도 쓰지 않는다.
 
     marcap 연도 파일이 1순위다. 없거나(404) 오래됐으면 경계 뒤를 포털로 채운다(_fill_from_portal).
     포털이 중간에 멈추면 그 앞까지 정정하고 report["stopped"] 에 코드를 남긴다 — 호출자가 알린다.
 
     `config.KR_OFFICIAL_MIN_YEAR` 이전 연도는 건드리지 않는다. 마감 연도(올해가 아닌 해)는
-    바뀐 행이 있을 때만 쓴다 — 메타데이터만 바꾸려고 파일을 다시 쓰면 바이트가 달라진다.
+    바뀐 행이 있을 때만 쓴다 — 메타데이터만 바꾸려고 파일을 다시 쓰면 바이트가 달라진다. 예외는
+    인증키가 있을 때다: 확인한 경계를 안 남기면 marcap 이 사라진 다음 실행에서 포털이 그 날들을 다시 바꾼다.
     apply=False 는 계획만 한다: 받기·검증·휴장일 확인·정정 계획·대량 변경 방어·종목 범위
     게이트를 운영 쓰기와 **같은 경로**(kr_db.preview_year)로 거친 뒤 파일은 쓰지 않는다.
     drop_dates 는 verify_closed_sessions 를 통과한 날짜만, 정정과 **한 번의 원자 쓰기**로 지운다.
@@ -712,23 +788,25 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     """
     if year < config.KR_OFFICIAL_MIN_YEAR:
         return {"year": year, "absent": False, "written": False, "skipped": "closed_year"}
+    budget = budget or Budget()
+    has_portal = bool(config.DATA_GO_KR_SERVICE_KEY.strip())
     if official is None:
         fetch = fetch or fetch_official_year         # 호출 시점에 찾는다(대역 주입이 먹도록)
         try:
             official = fetch(year)
         except OfficialAbsent:
-            pass
+            if not has_portal:
+                logger.info("kr_official_absent")
+                return {"year": year, "absent": True, "written": False}
     stored = kr_db.load_year(year, strict=True)
     marcap_through = None if official is None or official.empty else pd.Timestamp(official["Date"].max())
     previous, by_portal = official_through(year), _raised_by_portal(year)
     # 예비를 쓰는 동안에는 marcap 이 그보다 앞에서 끝나도 이미 올린 경계를 지킨다. 그 밖에는
     # marcap 의 마지막 날이 경계다.
-    keep = marcap_through is None or (previous is not None and previous >= marcap_through
-                                      and (by_portal or bool(config.DATA_GO_KR_SERVICE_KEY.strip())))
-    through, source = ((previous, PORTAL_SOURCE_NAME if by_portal else SOURCE_NAME) if keep
-                       else (marcap_through, SOURCE_NAME))
-    portal, stopped = _fill_from_portal(year, stored, marcap_through, through,
-                                        settle_from=settle_from, max_seconds=max_seconds)
+    keep = marcap_through is None or (previous is not None and previous > marcap_through
+                                      and (by_portal or has_portal))
+    through = previous if keep else marcap_through
+    portal, stopped = _fill_from_portal(year, stored, official, through, settle_from=settle_from, budget=budget)
     if official is None and portal is None:
         if stopped:
             raise KrCollectionError(stopped)
@@ -747,9 +825,12 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     if portal is not None:
         used = "official_datago" if official is None else "official_marcap_datago"
         official = portal if official is None else pd.concat([official, portal], ignore_index=True)
-        raised = _confirmed_through(year, through, portal)
-        if raised != through:
-            through, source = raised, PORTAL_SOURCE_NAME
+        through = _confirmed_through(year, previous, official.loc[
+            official["Date"] >= pd.Timestamp(settle_from), "Date"])
+        by_portal |= through != previous
+    # marcap 이 경계까지 왔으면(같은 날 포함) 경계는 marcap 의 것이다.
+    by_marcap = marcap_through is not None and through is not None and through <= marcap_through
+    source = PORTAL_SOURCE_NAME if by_portal and not by_marcap else SOURCE_NAME
     pairs = pd.Series(list(zip(stored["Code"].astype(str), stored["Date"])), index=stored.index)
     dropped = stored["Date"].isin(drops) | pairs.isin(set(keys))
     rows, report = plan_settlement(stored[~dropped], official, settle_from=settle_from)
@@ -775,7 +856,8 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
         logger.info("kr_official_planned", extra={"public_metrics": {
             **metrics, "kr_final_rows": report["reconcile"]["final_rows"]}})
         return report
-    if not rows.empty or drops or keys or (open_year and previous != through):
+    moved = previous != through and (open_year or has_portal)
+    if not rows.empty or drops or keys or moved or _raised_by_portal(year) != (source == PORTAL_SOURCE_NAME):
         # 쓸 행이 없어도 경계가 앞으로 갔으면 메타데이터만 갱신한다(같은 데이터를 다시 쓰는 비용).
         kr_db.save_year(target, year, file_metadata=_metadata(kr_db.file_metadata(year), report),
                         drop_dates=drops, drop_keys=keys)

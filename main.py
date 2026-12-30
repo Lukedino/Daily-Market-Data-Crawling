@@ -53,7 +53,6 @@ main.py — 수집 전용 CLI 진입점
 import argparse
 import logging
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -372,7 +371,7 @@ def _official_apply_mode() -> bool:
 
 
 def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=(), drop_keys=(),
-                           reports=None):
+                           reports=None, fetch=None):
     """게시 직전 공식값 정정. 반환: (정정으로 다시 쓴 연도, 공식 원천 실패 오류 또는 None).
 
     공식 원천을 못 받거나 형식이 틀리면 그 연도는 건드리지 않고 오류를 돌려준다 —
@@ -386,15 +385,13 @@ def _settle_official_years(years, *, settle_from=None, apply=None, drop_dates=()
     floor = settle_from or config.KR_OFFICIAL_SETTLE_FROM
     apply = _official_apply_mode() if apply is None else apply
     settled, failure = [], None
-    started = time.monotonic()
+    budget = kr_official.Budget()          # 예비 원천의 상한은 연도마다가 아니라 합계다
     for year in sorted(set(years)):
-        # 예비 원천의 시간 상한은 연도마다가 아니라 합계다 — 정정이 당일 게시 앞에서 돈다.
-        left = max(0, kr_official.PORTAL_MAX_SECONDS - (time.monotonic() - started))
         year_drops = [d for d in drop_dates if str(d).startswith(f"{int(year)}-")]
         year_keys = [(c, d) for c, d in drop_keys if str(d).startswith(f"{int(year)}-")]
         try:
             report = kr_official.settle_year(int(year), settle_from=floor, apply=apply,
-                                             max_seconds=left, drop_dates=year_drops,
+                                             fetch=fetch, budget=budget, drop_dates=year_drops,
                                              drop_keys=year_keys)
         except (kr_collector.KrCollectionError, kr_db_errors()) as error:
             code = getattr(error, "code", None) or (error.args[0] if len(error.args) == 1 else None)
@@ -761,7 +758,8 @@ def run_kr_daily(args, today=None):
     _require_daily_coverage(df, coverage_reference,
                             source="yfinance_fallback" if used_fallback else "fdr_snapshot")
     from data import kr_official
-    updated = kr_db.append_rows(kr_official.without_portal_confirmed(df), ohlc_only=used_fallback)
+    fetch = kr_official.fetch_once()
+    updated = kr_db.append_rows(kr_official.without_confirmed(df, fetch), ohlc_only=used_fallback)
 
     # 4b. 공식값 정정(2026-10-10) — 게시 직전에 marcap 이 실제로 제공한 날짜를 공식 OHLCV 로
     #     바꾸고 빠진 종목·날짜를 채운다. 오늘 잠정 수집이 공식 날짜를 건드렸더라도 여기서
@@ -773,7 +771,7 @@ def run_kr_daily(args, today=None):
         if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
             settle_years.insert(0, prev_year)
     reports = []
-    settled, official_error = _settle_official_years(settle_years, reports=reports)
+    settled, official_error = _settle_official_years(settle_years, reports=reports, fetch=fetch)
     official_error = _automatic_official_error(official_error)
     if official_error is None and _official_apply_mode():
         # 예비 원천을 쓰면 1월엔 전년도 12월분이 남아도 알린다(2월부터는 자동으로 정정하지 않는다).
@@ -872,9 +870,12 @@ def run_kr_backfill(args):
 
     kr_collector.validate_price_basis(df)
     from data import kr_official
-    updated = kr_db.append_rows(kr_official.without_portal_confirmed(df), ohlc_only=True)
-    # 수동 백필(yfinance)이 공식 날짜를 덮었으면 게시 전에 공식값으로 되돌린다.
-    settled, official_error = _settle_official_years(updated)
+    fetch = kr_official.fetch_once()
+    accepted = kr_official.without_confirmed(df, fetch)
+    updated = kr_db.append_rows(accepted, ohlc_only=True)
+    # 수동 백필(yfinance)이 공식 날짜를 덮었으면 게시 전에 공식값으로 되돌린다. 확정분뿐이라 남은 행이
+    # 없어도 정정은 돌린다 — 요청한 연도는 수집분으로 정한다.
+    settled, official_error = _settle_official_years(collected_dates.dt.year.unique().tolist(), fetch=fetch)
     official_error = _automatic_official_error(official_error)
     updated = sorted(set(updated) | set(settled))
 
@@ -887,6 +888,8 @@ def run_kr_backfill(args):
     if official_error is not None:
         raise official_error
 
+    if accepted.empty:
+        return                              # 저장한 행이 없다 — 성공한 백필로 기록하지 않는다
     # Failed publication must not be recorded as a successful backfill.
     last_date = collected_dates.max()
     status = kr_db.load_status()

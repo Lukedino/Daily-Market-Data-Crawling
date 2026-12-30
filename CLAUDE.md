@@ -244,14 +244,15 @@ Market | MarketId | Rank | Date
 
 **예비 원천(2026-12-30)** — 공공데이터포털 **금융위원회_주식시세정보**(`GetStockSecuritiesInfoService_V3`, 원주가, 다음 영업일 13시 이후 게시, 하루 10,000회,
 공공누리 1유형 — **출처: 금융위원회, 공공데이터포털**). marcap 이 12-14~12-28 실행에서 404 였던 일로 만들었다. marcap 이 정상이면 부르지 않는다.
-- **넘어가는 조건 둘**: ① marcap 이 404 ② marcap 의 마지막 날이 저장된 최신 거래일보다 3거래일 넘게 뒤처짐. 확정 경계 **다음 날부터**만 채우고 marcap 이 준 날은 marcap 값을 둔다.
-  marcap 이 검증에서 거절되거나(오염 의심) 네트워크로 못 받으면 넘어가지 않고 아래처럼 실패로 드러낸다. 키가 없으면 예비는 없는 것과 같다
-- **복귀**: marcap 이 돌아오면 다음 실행에서 연도 전체를 다시 대조해, 포털이 채운 날도 marcap 값으로 한 번 맞춘다. 포털은 확정된 날을 다시 묻지 않으므로 번갈아 덮어쓰지 않는다. 예비를 쓰는 동안 경계는 뒤로 가지 않는다
-- **받는 조건**: 휴장과 미게시가 똑같이 0건이라 KRX 달력의 거래일만 묻는다. 0건 뒤에 게시된 날이 있으면 `kr_official_gap`. 건수·날짜가 맞고, 시장별 종목 수가 직전 날·저장본 이웃 날과 5% 안이고, 저장본에서 거래된 종목이 시장별 1% 넘게 빠지지 않은 날만 받는다(아니면 `kr_official_invalid`).
-  막히면 그 앞까지만 정정하고 업로드 뒤 그 코드로 실패한다. 늦게 지정된 임시공휴일은 `holidays` 버전을 올려야 풀린다
-- **한도**: 실행당 연도별 30거래일(오래된 순서)·200회, 합계 8분. 하루 3회 호출, 초당 제한(오류 23)은 기다렸다 다시. 키 거절은 `kr_official_key_rejected`
+- **넘어가는 조건 둘**: ① marcap 이 404 ② marcap 의 마지막 날이 저장된 최신 거래일(모든 연도 기준 — 1월에 전년도 연말 며칠이 남지 않게)보다 3거래일 넘게 뒤처짐. 확정 경계 **다음 날부터**만 채우고 marcap 이 준 날은 marcap 값을 둔다.
+  marcap 이 검증에서 거절되거나(오염 의심, 대량 변경 포함) 네트워크로 못 받으면 포털을 부르지 않고 아래처럼 실패로 드러낸다. 키가 없으면 예비는 없는 것과 같다
+- **복귀**: marcap 이 돌아오면 다음 실행에서 연도 전체를 다시 대조해, 포털이 채운 날도 marcap 값으로 한 번 맞춘다. 포털은 확정된 날을 다시 묻지 않으므로 번갈아 덮어쓰지 않는다. 키가 있는 동안 경계는 뒤로 가지 않고, marcap 이 경계와 같은 날까지만 와도 원천 표시는 marcap 으로 돌아간다
+- **경계**: 예비를 쓴 실행은 저장된 경계 다음 날부터 이번에 실제로 대조한 날(marcap·포털, 하한 이후)이 이어진 데까지만 올린다. 키가 있으면 마감 연도도 경계가 움직였을 때 메타데이터를 쓴다(값이 같아도 1회) — 안 남기면 marcap 이 사라진 다음 실행에서 포털이 확인된 날을 다시 바꾼다. 키가 없을 때와 marcap 만 쓴 실행의 경계는 예전처럼 marcap 마지막 날이다
+- **받는 조건**: 휴장과 미게시가 똑같이 0건이라 KRX 달력의 거래일만 묻는다. 0건 뒤에 게시된 날이 있으면 `kr_official_gap`. 건수·날짜가 맞고, 시장별 종목 수가 직전 날·저장본 이웃 날과 5% 안이고, 저장본에서 거래된 종목이 시장별 1% 넘게 빠지지(거래량 0·빈 칸 포함) 않고, 종가 대량 변경에 걸리지 않은 날만 받는다(아니면 `kr_official_invalid`).
+  막히면 그 앞까지만 정정하고 업로드 뒤 그 코드로 실패한다. **한계**: 1% 안에서 빠진 종목은 잠정값으로 남은 채 그날이 확정되고 다시 묻지 않는다. 건수는 `kr_official_fallback_used` 의 `kr_missing_traded` 로 보고, 0 이 아니면 marcap 복귀 때 풀리는지 확인한다. 늦게 지정된 임시공휴일은 `holidays` 버전을 올려야 풀린다
+- **한도**: 한 실행의 모든 연도를 합쳐 30거래일(오래된 순서)·200회·8분(`Budget`). 거래일이 다하면 다음 실행이 잇고, 호출·시간이 다하면 `kr_official_unavailable`. 하루 3회 호출, 초당 제한(오류 23)은 기다렸다 다시. 키 거절은 `kr_official_key_rejected`
 - **키 보호**: 키가 요청 주소에 들어가므로 주소·예외 원문·응답 본문을 로그·예외 연쇄·알림에 싣지 않는다. https 만, 리다이렉트 안 따라감
-- **확정분 보호**: 포털이 경계를 올린 동안(`kr_official_source` 가 포털)에는 kr-daily·kr-backfill 이 확정된 날짜의 잠정·yfinance 행을 버린다(`kr_official_dates_kept`). marcap 이 있을 때는 매 실행 전체 대조가 되돌리므로 버리지 않는다
+- **확정분 보호**: 키가 있으면 kr-daily·kr-backfill 은 저장하기 전에 marcap 을 먼저 보고, 이번 marcap 이 되돌려 줄 수 없는 확정 행(하한~경계, 저장본에 이미 있는 종목·날짜)을 덮는 잠정·yfinance 행만 버린다(`kr_official_dates_kept`). 빠져 있던 종목은 채워진다. marcap 이 정상이면 버리는 것이 없다. 백필 행이 전부 버려지면 정정만 하고 `kr_status` 에 성공으로 남기지 않는다. **키를 빼면 이 보호도 꺼진다** — 포털이 경계를 올린 뒤 키를 빼고 확정 구간을 백필하지 말 것
 - **행 삭제 옵션은 marcap 으로만**: 포털만 있으면 `--drop-closed-dates`·`--drop-prelisting-keys` 는 거절된다. 포털이 채운 행은 소속부(Dept)가 비어 있을 수 있다(원천에 없음)
 
 공통 정정 규칙:
@@ -273,7 +274,7 @@ Market | MarketId | Rank | Date
 kr-daily 는 오늘 저장 뒤 현재 연도(1월엔 전년도도)를 정정하고, kr-backfill 은 갱신한 연도를 업로드 전에 정정한다.
 공식 원천 실패(`kr_official_unavailable`·`kr_official_invalid`)는 잠정 데이터를 **보존한 채 업로드까지 끝낸 뒤** 같은 코드로
 실패해 텔레그램이 울린다. 공식 경계 뒤 잠정 거래일이 10일을 넘으면 `kr_official_stale`(키가 있으면 1월엔 전년도도 본다). 공식 파일이 아직 없는 연도(404)는
-`kr_official_absent` 경고만. 외부 원천 이상 방어: 압축 해제 전 행 수 200만 초과·거래 있는 행의 고가<저가는 `kr_official_invalid`, 저장 종가와 5% 넘게 다른 행이 한 날짜의 20% 를 넘으면 정정 전체를 거부(`kr_official_invalid`, 2026 일괄 실측 최대 3.4%). 공개 로그 지표: `kr_official_through`·`kr_dates`·`kr_rows_added`·`kr_rows_replaced`·`kr_provisional_sessions`·`kr_source`(`official_marcap`·`official_datago`·둘 다면 `official_marcap_datago`).
+`kr_official_absent` 경고만. 외부 원천 이상 방어: 압축 해제 전 행 수 200만 초과·거래 있는 행의 고가<저가는 `kr_official_invalid`, 저장 종가와 5% 넘게 다른 행이 한 날짜의 20% 를 넘으면 정정 전체를 거부(`kr_official_invalid`, 2026 일괄 실측 최대 3.4%). 공개 로그 지표: `kr_official_through`·`kr_dates`·`kr_rows_added`·`kr_rows_replaced`·`kr_provisional_sessions`·`kr_missing_traded`·`kr_source`(`official_marcap`·`official_datago`·둘 다면 `official_marcap_datago`).
 
 **예비 원천을 처음 켜는 순서(1회)**: 병합 → 저장소 Secret `DATA_GO_KR_SERVICE_KEY` 등록. 등록 전에는 동작이 그대로이고, 등록해도 marcap 이 정상이면 포털을 부르지 않는다.
 처음 전환된 날(로그 `kr_official_fallback_used`)에는 `kr_official_settled` 의 `kr_official_through` 가 직전 거래일까지 갔는지 본다. 미리 보려면 PC 에서 키를 환경변수로 넣고 `--mode kr-settle --plan --report plan.json`(marcap 이 정상이면 포털은 나오지 않는다).
