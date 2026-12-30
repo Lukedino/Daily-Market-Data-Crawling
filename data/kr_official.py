@@ -57,6 +57,8 @@ AUTO_RECHECK_SESSIONS, AUTO_PENDING_SESSIONS = 5, 30
 AUTO_LIMITS, FULL_LIMITS = (200, 480), (2000, 3600)
 # 하루 종목 수가 이웃 날과 시장별로 이만큼 넘게 다르면 받지 않는다(2026 실측 최대 1.9%, KONEX).
 COUNT_TOLERANCE_PCT = 5.0
+# 저장본에 거래가 있는데 공식에 없는 종목이 시장별로 이만큼 넘으면 덜 게시된 날로 본다. 2026-12 실측 16일은 0건.
+MISSING_TRADED_PCT = 1.0
 # 외부 원천이 저장본을 대량으로 바꾸려 하면 정정하지 않는다. 2026 일괄 정정 실측의 날짜별 최대
 # 비율은 3.4%(1월, 조정가→원가) — 그 몇 배인 20% 를 넘는 날이 하나라도 있으면 원천 이상으로 본다.
 CLOSE_SHIFT_PCT = 5.0
@@ -170,8 +172,10 @@ class _Client:
             raise _Refused("kr_official_unavailable", retry=status == 429 or status >= 500)
         if code is None:
             raise _Refused("kr_official_invalid")
-        if code == "3":                                      # NODATA
+        if code == "3" and not rows and total == 0:          # NODATA
             return [], 0
+        if code == "3":                                      # 자료가 없다면서 건수나 행이 있다
+            raise _Refused("kr_official_invalid")
         if code != "0":
             raise _Refused("kr_official_unavailable", retry=code in _RETRY_CODES)
         if rows is None:
@@ -199,16 +203,17 @@ def _parse(body: bytes):
         # 키·한도 오류는 HTTP 200 에 XML 로 오기도 한다.
         found = re.search(rb"<(?:returnReasonCode|resultCode)>\s*(\d{1,4})\s*<", body)
         return (str(int(found.group(1))) if found else None), None, 0
+    rows, total = None, 0
     try:
-        total = int(data["body"]["totalCount"])
         items = data["body"].get("items") or {}
         rows = items.get("item") or [] if isinstance(items, dict) else items
         rows = [rows] if isinstance(rows, dict) else rows
+        total = int(data["body"]["totalCount"])
         if total < 0 or not isinstance(rows, list):
             raise ValueError
         return code, rows, total
     except Exception:
-        return code, None, 0
+        return code, rows if code == "3" else None, total
 
 
 def _number(value):
@@ -275,6 +280,20 @@ def _count_is_usual(frame: pd.DataFrame, usual: dict) -> bool:
         for market in usual.keys() | now.keys())
 
 
+def _is_complete(frame: pd.DataFrame, previous: Optional[pd.DataFrame], stored: pd.DataFrame,
+                 day: date) -> bool:
+    """덜 게시된 날이 아닌가. 직전에 받은 날만 보면 조금씩 줄어드는 응답이 이어져 통과하므로
+    저장본의 이웃 날과도 비교하고, 그날 저장본에서 거래된 종목이 공식에 빠졌는지도 본다."""
+    usual = _usual_counts(stored, day)
+    if not _count_is_usual(frame, usual):
+        return False
+    if previous is not None and not _count_is_usual(frame, previous["Market"].value_counts().to_dict()):
+        return False
+    traded = stored[stored["Date"].eq(pd.Timestamp(day)) & pd.to_numeric(stored["Volume"], errors="coerce").gt(0)]
+    missing = traded.loc[~traded["Code"].astype(str).isin(frame["Code"]), "Market"].value_counts()
+    return all(count * 100 <= usual.get(market, 0) * MISSING_TRADED_PCT for market, count in missing.items())
+
+
 def fetch_official_days(year: int, *, days, stored: pd.DataFrame, confirmed=None, limits=FULL_LIMITS,
                         request_get=None) -> pd.DataFrame:
     """days(오름차순)를 하루씩 받아, 앞에서부터 거래일이 빠짐없이 이어진 만큼만 돌려준다.
@@ -300,9 +319,7 @@ def fetch_official_days(year: int, *, days, stored: pd.DataFrame, confirmed=None
                 continue
             if waiting:                                      # 뒤 날짜는 있는데 앞 거래일이 비었다
                 raise _Refused("kr_official_gap")
-            usual = (frames[-1]["Market"].value_counts().to_dict() if frames
-                     else _usual_counts(stored, day))
-            if not _count_is_usual(frame, usual):
+            if not _is_complete(frame, frames[-1] if frames else None, stored, day):
                 raise _Refused("kr_official_invalid")
             frames.append(frame)
         except _Refused as refused:
@@ -336,14 +353,17 @@ def _days_to_ask(year: int, floor, through, *, full: bool, drops=(), keys=()) ->
     return recheck + krx_calendar.trading_days(after.date(), last)[:AUTO_PENDING_SESSIONS]
 
 
-def _confirmed_through(year: int, through, official: pd.DataFrame):
+def _confirmed_through(year: int, through, official: pd.DataFrame, settle_from):
     """새 확정 경계. 기존 경계 다음 거래일부터 빠짐없이 이어진 날까지만 나아간다.
 
-    수동 실행이 경계보다 한참 뒤에서 시작하면 그 사이가 비므로 경계는 그대로다.
+    수동 실행이 경계보다 한참 뒤에서 시작하면 그 사이가 비므로 경계는 그대로다. 삭제 근거를
+    보려고 하한보다 앞까지 받은 날(drop_dates·drop_keys)은 정정하지 않았으므로 세지 않는다.
     """
     first = (through + pd.Timedelta(days=1) if through is not None
              else max(pd.Timestamp(year, 1, 1), pd.Timestamp(config.KR_OFFICIAL_SETTLE_FROM)))
-    have = set(official["Date"])
+    have = set(official.loc[official["Date"] >= pd.Timestamp(settle_from), "Date"])
+    if not have:
+        return through
     for day in krx_calendar.trading_days(first.date(), max(have).date()):
         if pd.Timestamp(day) not in have:
             break
@@ -633,10 +653,12 @@ def reconcile(final: pd.DataFrame, official: pd.DataFrame, *, settle_from) -> di
 
 
 def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = None,
-                fetch=None, apply: bool = True, full: bool = True, drop_dates=(), drop_keys=()) -> dict:
+                fetch=None, apply: bool = True, full: bool = True, max_seconds=None,
+                drop_dates=(), drop_keys=()) -> dict:
     """저장본 한 연도를 공식값으로 정정한다. 공식이 아직 게시한 날이 없으면 아무것도 쓰지 않는다.
 
     full=False(자동 경로)는 최근 확정분 며칠과 경계 뒤만, True(수동)는 하한부터 전부 묻는다.
+    max_seconds 는 받기 시간 상한을 줄인다(자동 경로가 두 연도를 정정할 때 나눠 쓴다).
     받다가 멈추면 그 앞까지 정정하고 report["stopped"] 에 코드를 남긴다 — 호출자가 실패로 알린다.
     `config.KR_OFFICIAL_MIN_YEAR` 이전 연도는 건드리지 않는다. 마감 연도(올해가 아닌 해)는
     바뀐 행이 있을 때만 쓴다 — 메타데이터만 바꾸려고 파일을 다시 쓰면 바이트가 달라진다.
@@ -654,9 +676,10 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     if official is None:
         fetch = fetch or fetch_official_days         # 호출 시점에 찾는다(대역 주입이 먹도록)
         days = _days_to_ask(year, settle_from, through, full=full, drops=drops, keys=keys)
+        calls, seconds = FULL_LIMITS if full else AUTO_LIMITS
         try:
             official = fetch(year, days=days, stored=stored, confirmed=through,
-                             limits=FULL_LIMITS if full else AUTO_LIMITS)
+                             limits=(calls, seconds if max_seconds is None else max_seconds))
         except OfficialAbsent as absent:
             key_absent = isinstance(absent, OfficialKeyAbsent)
             logger.warning("kr_official_key_absent" if key_absent else "kr_official_absent")
@@ -677,7 +700,7 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
         return report
     # 대조도 받은 구간 안에서만 한다 — 묻지 않은 날을 '초과 날짜' 로 세지 않게.
     compare_from = max(pd.Timestamp(settle_from), official["Date"].min())
-    report["official_through"] = _confirmed_through(year, through, official)
+    report["official_through"] = _confirmed_through(year, through, official, settle_from)
     open_year = year >= datetime.now(timezone.utc).year
     target = rows if not rows.empty else stored.iloc[0:0]
     metrics = {"kr_official_through": _iso(report["official_through"]),
@@ -704,13 +727,14 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     return report
 
 
-def provisional_sessions(year: int, *, settle_from) -> int:
+def provisional_sessions(year: int, *, settle_from, through=None) -> int:
     """하한 이후 저장 거래일 중 공식 확정 경계 뒤에 남은(=아직 잠정인) 거래일 수.
 
     하한 이전은 이 정책의 대상이 아니라 세지 않는다(첫 배포 때 과거 이력이 '지연'으로
-    잡히지 않게).
+    잡히지 않게). through 는 이번 실행이 확인한 경계 — 마감 연도는 값이 모두 같으면 파일을 다시
+    쓰지 않아 메타데이터의 경계가 뒤처져 있을 수 있다. 없으면 메타데이터를 본다.
     """
     counts = kr_db.session_counts(kr_db.load_year(year, strict=True))
     dates = counts.index[counts.index >= pd.Timestamp(settle_from)]
-    through = official_through(year)
+    through = through if through is not None else official_through(year)
     return int(len(dates) if through is None else (dates > through).sum())

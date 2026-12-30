@@ -53,6 +53,7 @@ main.py — 수집 전용 CLI 진입점
 import argparse
 import logging
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -386,12 +387,16 @@ def _settle_official_years(years, *, settle_from=None, apply=None, full=False, d
     floor = settle_from or config.KR_OFFICIAL_SETTLE_FROM
     apply = _official_apply_mode() if apply is None else apply
     settled, failure = [], None
+    started = time.monotonic()
     for year in sorted(set(years)):
+        # 자동 경로의 시간 상한은 연도마다가 아니라 합계다 — 정정이 당일 게시 앞에서 돈다.
+        left = None if full else max(0, kr_official.AUTO_LIMITS[1] - (time.monotonic() - started))
         year_drops = [d for d in drop_dates if str(d).startswith(f"{int(year)}-")]
         year_keys = [(c, d) for c, d in drop_keys if str(d).startswith(f"{int(year)}-")]
         try:
             report = kr_official.settle_year(int(year), settle_from=floor, apply=apply, full=full,
-                                             drop_dates=year_drops, drop_keys=year_keys)
+                                             max_seconds=left, drop_dates=year_drops,
+                                             drop_keys=year_keys)
         except (kr_collector.KrCollectionError, kr_db_errors()) as error:
             code = getattr(error, "code", None) or (error.args[0] if len(error.args) == 1 else None)
             logger.error("kr_official_failed", extra={"failure_code": code if isinstance(code, str) else None})
@@ -416,11 +421,18 @@ def kr_db_errors():
     return kr_db.KrCoverageError
 
 
-def _official_staleness(year):
-    """공식 확정이 지나치게 늦으면(잠정 거래일이 한도 초과) 실패 오류를 돌려준다."""
+def _official_staleness(year, reports=()):
+    """공식 확정이 지나치게 늦으면(잠정 거래일이 한도 초과) 실패 오류를 돌려준다.
+
+    reports 는 이번 실행의 정정 결과 — 저장하지 않은 마감 연도의 확인 경계를 여기서 얻는다.
+    """
     import config
     from data import kr_official
-    pending = kr_official.provisional_sessions(year, settle_from=config.KR_OFFICIAL_SETTLE_FROM)
+    if year < config.KR_OFFICIAL_MIN_YEAR:
+        return None
+    through = next((r.get("official_through") for r in reports if r["year"] == year), None)
+    pending = kr_official.provisional_sessions(year, settle_from=config.KR_OFFICIAL_SETTLE_FROM,
+                                               through=through)
     if pending > kr_official.STALE_AFTER_SESSIONS:
         logger.error("kr_official_stale", extra={"public_metrics": {"kr_provisional_sessions": pending}})
         return kr_official.OfficialStale()
@@ -761,10 +773,12 @@ def run_kr_daily(args, today=None):
         prev_year = current_year - 1
         if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
             settle_years.insert(0, prev_year)
-    settled, official_error = _settle_official_years(settle_years)
+    reports = []
+    settled, official_error = _settle_official_years(settle_years, reports=reports)
     official_error = _automatic_official_error(official_error)
     if official_error is None and _official_apply_mode():
-        official_error = _official_staleness(current_year)
+        # 전년도 12월분이 1월에 끝내 확정되지 않아도 알린다(2월부터는 자동으로 정정하지 않는다).
+        official_error = next(filter(None, (_official_staleness(y, reports) for y in settle_years)), None)
     updated = sorted(set(updated) | set(settled))
 
     # 5. Drive 업로드
