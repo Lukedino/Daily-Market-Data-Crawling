@@ -437,9 +437,15 @@ def _fill_from_portal(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataF
     if marcap is not None:
         plan_settlement(stored, marcap, settle_from=settle_from)     # 거절될 marcap 이면 묻기 전에 실패한다
     frame, stopped = fetch_official_days(days, stored=stored, budget=budget)
+    missing = pd.DataFrame() if frame is None else _missing_traded(frame, stored)
     logger.warning("kr_official_fallback_used", extra={"public_metrics": {
         "kr_dates": 0 if frame is None else int(frame["Date"].nunique()), "kr_source": "official_datago",
-        "kr_missing_traded": 0 if frame is None else len(_missing_traded(frame, stored))}})
+        "kr_missing_traded": len(missing)}})
+    if not missing.empty:
+        # 거래된 종목이 거래량 0 으로 온 행은 '빠짐' 이다 — 저장값을 0 으로 덮지 않게 행째 뺀다.
+        wrong = pd.MultiIndex.from_frame(frame[["Code", "Date"]]).isin(
+            pd.MultiIndex.from_arrays([missing["Code"].astype(str), missing["Date"]]))
+        frame = frame[~(wrong & frame["Volume"].eq(0))].reset_index(drop=True)
     return frame, stopped
 
 
@@ -457,6 +463,25 @@ def _confirmed_through(year: int, through, checked: pd.Series):
             break
         through = pd.Timestamp(day)
     return through
+
+
+def _marcap_boundary(year: int, previous, stored: pd.DataFrame, official: pd.DataFrame, *, settle_from):
+    """marcap 만으로 올릴 수 있는 확정 경계. 빠진 날이 없으면 marcap 의 마지막 날 그대로다.
+
+    빠진 날 = 저장된 경계 뒤의 거래일인데 저장본에는 있고 이번에 대조한 marcap(하한 이후)에는 없는 날.
+    저장본에도 없는 날은 세지 않는다 — 달력이 모르는 임시공휴일에 경계가 멈추면 안 되고, 확정이라
+    잘못 표시될 행도 없다.
+    """
+    last = pd.Timestamp(official["Date"].max())
+    first = (previous + pd.Timedelta(days=1) if previous is not None
+             else max(pd.Timestamp(year, 1, 1), pd.Timestamp(config.KR_OFFICIAL_SETTLE_FROM)))
+    checked = set(official.loc[official["Date"] >= pd.Timestamp(settle_from), "Date"])
+    unchecked = set(stored["Date"]) - checked
+    gap = next((day for day in map(pd.Timestamp, krx_calendar.trading_days(first.date(), last.date()))
+                if day in unchecked), None)
+    if gap is None:
+        return last
+    return max((day for day in checked if first <= day < gap), default=previous)
 
 
 def without_confirmed(frame: pd.DataFrame, fetch) -> pd.DataFrame:
@@ -571,7 +596,10 @@ def plan_settlement(stored: pd.DataFrame, official: pd.DataFrame, *, settle_from
     _require_plausible(joined)
     target = pd.DataFrame({"Code": joined["Code"], "Date": joined["Date"]})
     for column in MEASURED:
-        target[column] = joined[column].where(joined[column].notna(), joined[f"{column}_s"])
+        given = joined[column].notna()
+        if column in _ZERO_PRESERVED:                # 시총·주식수 0 은 빈 값 — 저장될 값으로 순위를 매긴다
+            given &= joined[column].ne(0).fillna(False).astype(bool)
+        target[column] = joined[column].where(given, joined[f"{column}_s"])
     for column in FILL_ONLY:
         target[column] = joined[f"{column}_s"].where(joined[f"{column}_s"].notna(), joined[column])
     target["Market"] = joined["Market_s"].where(joined["Market_s"].notna(),
@@ -801,11 +829,13 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     marcap_through = None if official is None or official.empty else pd.Timestamp(official["Date"].max())
     previous, by_portal = official_through(year), _raised_by_portal(year)
     # 예비를 쓰는 동안에는 marcap 이 그보다 앞에서 끝나도 이미 올린 경계를 지킨다. 그 밖에는
-    # marcap 의 마지막 날이 경계다.
+    # marcap 의 마지막 날이 경계다(중간에 빠진 거래일이 있으면 그 앞 — _marcap_boundary).
     keep = marcap_through is None or (previous is not None and previous > marcap_through
                                       and (by_portal or has_portal))
     through = previous if keep else marcap_through
     portal, stopped = _fill_from_portal(year, stored, official, through, settle_from=settle_from, budget=budget)
+    if not keep:                      # 포털이 물을 날은 marcap 의 마지막 날 뒤 그대로다
+        through = _marcap_boundary(year, previous, stored, official, settle_from=settle_from)
     if official is None and portal is None:
         if stopped:
             raise KrCollectionError(stopped)
