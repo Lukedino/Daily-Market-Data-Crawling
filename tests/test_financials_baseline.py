@@ -176,12 +176,13 @@ def _kr_baseline_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(financials_db, "upload_financials", lambda *a, **k: None)
     monkeypatch.setattr(kr_db, "ensure_year_baselines", lambda years, **kw: {y: "ok" for y in years})
     from datetime import date as _d
+    today = _d.today()          # 날짜를 박으면 해가 바뀐 뒤 지난해 기준본으로 보여 거절된다
     marcap = pd.DataFrame({
         "Code": ["005930"], "Marcap": [500], "Stocks": [100],
-        "Date": [_d(2026, 9, 3)],
+        "Date": [today],
     })
-    monkeypatch.setattr(kr_db, "load_year", lambda year, strict=False: marcap if year == 2026 else marcap.iloc[:0])
-    marcap.attrs["krx_snapshot"] = {"version": 1, "provider": "fdr_krx_cache", "source_date": "2026-09-03"}
+    monkeypatch.setattr(kr_db, "load_year", lambda year, strict=False: marcap if year == today.year else marcap.iloc[:0])
+    marcap.attrs["krx_snapshot"] = {"version": 1, "provider": "fdr_krx_cache", "source_date": str(today)}
     monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: marcap)
 
 

@@ -238,8 +238,9 @@ def test_unverified_basis_stops_before_save_upload_and_cursor(harness, fault):
     calls, monkeypatch = harness
     monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "absent")
     original = _new_rows()
-    ohlc_db.save_year(original, "us", date.today().year)
-    path = ohlc_db.local_path("us", date.today().year)
+    year = original["Date"].iloc[0].year          # 1월 1일에는 어제가 지난해다
+    ohlc_db.save_year(original, "us", year)
+    path = ohlc_db.local_path("us", year)
     before = path.read_bytes()
     candidate = original.copy()
     if fault == "mismatch":
@@ -260,7 +261,7 @@ def test_dividend_in_the_window_no_longer_holds_the_whole_market(harness):
     재조정된 값이 저장본과 달라도 그 종목만 overlap 비교에서 빠지고 게시는 진행된다."""
     calls, monkeypatch = harness
     monkeypatch.setattr(ohlc_db, "download_year_state", lambda *a, **k: "absent")
-    ohlc_db.save_year(_new_rows(), "us", date.today().year)
+    ohlc_db.save_year(_new_rows(), "us", _new_rows()["Date"].iloc[0].year)
     candidate = _new_rows()
     candidate["Close"] = 0.998                      # auto_adjust 소급 재조정
     candidate.attrs["ohlc_request"] = {"actions_complete": True, "action_tickers": ["AAA"]}
