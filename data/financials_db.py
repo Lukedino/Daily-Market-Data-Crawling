@@ -209,11 +209,20 @@ def _promote(candidates):
             temporary.unlink(missing_ok=True)
 
 
+def ratio_row_has_value(row):
+    """종목·수집일 말고 값이 하나라도 있는가. ETF 처럼 일부만 있는 행은 정상이다."""
+    return any(pd.notna(row.get(column)) for column in _RATIOS_COLS
+               if column not in {"Ticker", "SnapDate"})
+
+
 def _save(frame, market, kind):
     _partition(market, kind)
     if frame.empty:
         return []
     frame = _validated_frame(frame, kind)
+    # 새로 받은 행만 본다. 예전에 저장된 빈 행은 기준본에 있어도 그대로 읽는다.
+    if kind == "ratios" and not frame.apply(ratio_row_has_value, axis=1).all():
+        raise FinancialsStateError("financials_collection_empty")
     primary = _date_column(kind)
     candidates = []
     loader = load_financials_year if kind == "financials" else load_ratios_year

@@ -186,11 +186,12 @@ def _kr_baseline_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(kr_collector, "read_krx_snapshot", lambda: marcap)
 
 
-class _EmptyDart:
-    """finstate가 항상 응답 없음 — 실네트워크·실계정 없이 배선만 검증."""
+class _OneRowDart:
+    """finstate가 늘 같은 한 행 — 실네트워크·실계정 없이 배선만 검증."""
 
     def finstate(self, code, year, reprt_code="11011"):
-        return None
+        return pd.DataFrame([{"sj_div": "IS", "fs_div": "CFS", "account_nm": "당기순이익",
+                              "thstrm_amount": "10", "thstrm_add_amount": ""}])
 
 
 def test_collector_kr_calls_baseline_before_save(monkeypatch, tmp_path):
@@ -203,7 +204,7 @@ def test_collector_kr_calls_baseline_before_save(monkeypatch, tmp_path):
                         calls.append((market, tuple(kinds))))
     monkeypatch.setattr(kfc, "_SLEEP_SEC", 0)
 
-    kfc.collect_kr_financials(top_n=10, upload=True, dart=_EmptyDart(), years=[2026])
+    kfc.collect_kr_financials(top_n=10, upload=True, dart=_OneRowDart(), years=[2026])
     assert calls == [("kr", ("financials",))]
 
 
@@ -216,5 +217,5 @@ def test_collector_kr_skips_baseline_without_upload(monkeypatch, tmp_path):
                         lambda *a, **k: calls.append(a))
     monkeypatch.setattr(kfc, "_SLEEP_SEC", 0)
 
-    kfc.collect_kr_financials(top_n=10, upload=False, dart=_EmptyDart(), years=[2026])
+    kfc.collect_kr_financials(top_n=10, upload=False, dart=_OneRowDart(), years=[2026])
     assert calls == []
