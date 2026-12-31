@@ -45,6 +45,10 @@ SCHEMA_COLS = [
     "Market", "MarketId", "Rank", "Date",
 ]
 
+# 파일 메타데이터의 공식 확정 경계와 그 경계를 올린 원천(뜻은 data/kr_official.py).
+META_THROUGH = b"kr_official_through"
+META_SOURCE = b"kr_official_source"
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 경로 헬퍼
@@ -285,7 +289,10 @@ def file_metadata(year: int) -> dict:
 
     열을 바꾸지 않고 파일에 붙여 두는 정보다 — 공식 확정 경계 등(data/kr_official.py).
     """
-    path = local_path(year)
+    return _path_metadata(local_path(year))
+
+
+def _path_metadata(path: Path) -> dict:
     if not path.exists():
         return {}
     try:
@@ -297,6 +304,40 @@ def file_metadata(year: int) -> dict:
 
 def _existing_metadata(year: int) -> dict:
     return file_metadata(year)
+
+
+def _boundary(metadata: dict) -> Optional[pd.Timestamp]:
+    value = metadata.get(META_THROUGH)
+    try:
+        return pd.Timestamp(value.decode()) if value else None
+    except Exception:
+        return None
+
+
+def _download_metadata(remote: dict, local: dict, remote_rows: pd.DataFrame, merged: pd.DataFrame) -> dict:
+    """내려받은 파일을 로컬 행과 합쳐 다시 쓸 때 남길 메타데이터.
+
+    겹치는 행은 원격 것이 남으므로(_merge_year) 원격 메타데이터를 잇는다. 원격에 경계가 없으면
+    로컬에 있어도 경계를 만들지 않는다. 확정 경계는 넓어지지 않게 가장 이른 데로 둔다:
+      - 로컬 경계가 더 이르면 로컬 경계(원천 표시도 로컬 것)
+      - 원격이 모르는 로컬 행이 그 안에 있으면 그 행이 있는 날의 앞 거래일. 앞이 없으면 경계를 뺀다
+    """
+    metadata = dict(remote)
+    through, mine = _boundary(remote), _boundary(local)
+    if through is not None and mine is not None and mine < through:
+        through = mine
+        metadata.pop(META_SOURCE, None)
+        metadata |= {key: local[key] for key in (META_THROUGH, META_SOURCE) if key in local}
+    if through is not None:
+        keys = ["Code", "Date"]
+        known = pd.MultiIndex.from_frame(merged[keys]).isin(pd.MultiIndex.from_frame(remote_rows[keys]))
+        unknown = merged.loc[~known & merged["Date"].le(through), "Date"]
+        if not unknown.empty:
+            through = merged.loc[merged["Date"] < unknown.min(), "Date"].max()
+            metadata[META_THROUGH] = b"" if pd.isna(through) else through.date().isoformat().encode()
+    if through is None or pd.isna(through):
+        metadata = {key: value for key, value in metadata.items() if key not in (META_THROUGH, META_SOURCE)}
+    return metadata
 
 
 def _write_staged_frame(df: pd.DataFrame, year: int, destination: Path, metadata: Optional[dict] = None):
@@ -557,8 +598,9 @@ def download_year_state(year: int, uploader=None) -> str:
             return "absent"
         remote = _read_year_path(temporary, year)
         if not existing.empty:
-            remote = _merge_year(remote, existing, year)
-            _write_staged_frame(remote, year, temporary)
+            merged = _merge_year(remote, existing, year)
+            metadata = _download_metadata(_path_metadata(temporary), file_metadata(year), remote, merged)
+            _write_staged_frame(merged, year, temporary, metadata)
         os.replace(temporary, dest)
         temporary = None
         logger.info(f"[KrDB] Drive 다운로드 완료: {filename}")
@@ -600,7 +642,8 @@ def download_all(uploader=None):
             incoming = _read_year_path(path, year)
             existing = load_year(year, strict=True)
             merged = _merge_year(incoming, existing, year) if not existing.empty else incoming
-            _write_staged_frame(merged, year, path)
+            metadata = _download_metadata(_path_metadata(path), file_metadata(year), incoming, merged)
+            _write_staged_frame(merged, year, path, metadata)
             candidates.append((path, local_path(year)))
         # Local-only partitions are also validated before the first promotion.
         for path in _LOCAL_ROOT.glob("marcap-*.parquet"):

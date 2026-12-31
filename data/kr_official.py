@@ -85,8 +85,7 @@ MAX_SHIFTED_SHARE_PCT = 20.0
 STALE_AFTER_SESSIONS = 10          # 공식 확정이 우리 최신일보다 거래일 10개 넘게 뒤처지면 알린다
 SETTLEMENT_LOG_LIMIT = 30          # parquet 메타데이터에 남기는 최근 정정 기록 수
 
-META_THROUGH = b"kr_official_through"
-META_SOURCE = b"kr_official_source"
+META_THROUGH, META_SOURCE = kr_db.META_THROUGH, kr_db.META_SOURCE
 META_LOG = b"kr_settlement_log"
 SOURCE_NAME = "FinanceData/marcap"
 PORTAL_SOURCE_NAME = "data.go.kr/GetStockSecuritiesInfoService_V3"
