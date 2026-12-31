@@ -166,11 +166,14 @@ def required_sessions(start: date, end: date) -> list[date]:
 
 
 def drop_closed_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    """KRX 휴장일(주말 포함) 행을 뺀다. 반환: (남은 df, 뺀 행 수)."""
+    """KRX 휴장일(주말 포함) 행을 빼고, 뺐으면 등락률을 다시 계산한다. 반환: (남은 df, 뺀 행 수)."""
     if df.empty:
         return df, 0
     closed = df["Date"].map(lambda day: krx_calendar.session_status(day)[0] == "closed")
-    return df[~closed].reset_index(drop=True), int(closed.sum())
+    out = df[~closed].reset_index(drop=True)
+    if closed.any():
+        out["ChangesRatio"] = out.groupby("Ticker")["Close"].pct_change() * 100
+    return out, int(closed.sum())
 
 
 def validate_values(df: pd.DataFrame) -> None:

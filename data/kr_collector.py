@@ -29,6 +29,7 @@ import pandas as pd
 import requests
 
 import config
+from data import krx_calendar
 
 logger = logging.getLogger(__name__)
 
@@ -575,6 +576,11 @@ def collect_backfill(start_date: str, end_date: str,
                 df_t["Date"] = pd.to_datetime(df_t["Date"])
                 if df_t["Date"].dt.tz is not None:
                     df_t["Date"] = df_t["Date"].dt.tz_localize(None)
+                # 야후가 휴장일에 준 봉은 등락률을 재기 전에 버린다. 달력을 모르는 날은 둔다.
+                closed = df_t["Date"].map(lambda d: krx_calendar.session_status(d.date())[0] == "closed")
+                df_t = df_t[~closed].reset_index(drop=True)
+                if df_t.empty:
+                    continue
 
                 df_t = df_t.rename(columns={
                     "Open": "Open", "High": "High", "Low": "Low",

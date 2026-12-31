@@ -457,3 +457,26 @@ def test_placeholders_are_valid_zero_row_slots(tmp_path):
     (path,) = module.write(tmp_path, [2024])
     frame = ohlc_db._read_year_path(path, 2024)
     assert frame.empty and list(frame.columns) == kr_index._SCHEMA_COLS
+
+
+def test_change_after_a_closed_row_is_measured_from_the_last_session(db):
+    """휴장일 봉을 빼면 다음 거래일 등락률은 직전 거래일 종가에서 다시 잰다."""
+    days = [date(2024, 2, 7), date(2024, 2, 8), HOLIDAY, date(2024, 2, 13)]
+    closes = [100.0, 100.0, 105.0, 110.0]
+    raw = pd.DataFrame({c: closes for c in ("Open", "High", "Low", "Close")} | {"Volume": 1.0},
+                       index=pd.DatetimeIndex(days))
+    both = pd.concat([kr_index.normalize(raw * scale, symbol) for symbol, scale in (("^KS11", 1.0), ("^KQ11", 2.0))],
+                     ignore_index=True)
+    out, dropped = kr_index.drop_closed_rows(both)
+    assert dropped == 2 and HOLIDAY not in set(out["Date"])
+    for _, rows in out.groupby("Ticker"):
+        assert rows["ChangesRatio"].isna().tolist() == [True, False, False]
+        assert rows["ChangesRatio"].iloc[1:].tolist() == pytest.approx([0.0, 10.0])
+
+
+def test_frames_without_closed_rows_are_returned_unchanged(db):
+    frame = kr_index.fetch(date(2024, 2, 13), date(2024, 2, 16), fetcher=make_fetcher())
+    frame.loc[1, "ChangesRatio"] = 7.0                                       # 다시 계산했다면 사라진다
+    out, dropped = kr_index.drop_closed_rows(frame)
+    assert dropped == 0
+    pd.testing.assert_frame_equal(out, frame, check_exact=True)

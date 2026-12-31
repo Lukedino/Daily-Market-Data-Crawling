@@ -156,6 +156,38 @@ def test_backfill_downloads_raw_prices_and_verifies(monkeypatch):
     kr_collector.validate_price_basis(out)
 
 
+def _collected(monkeypatch, closes, start="2026-09-24", end="2026-09-28"):
+    monkeypatch.setattr(kr_collector, "time", SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(kr_collector, "_build_universe",
+                        lambda fdr, fallback_meta=None: pd.DataFrame({
+                            "Code": ["005930", "247540"], "Name": ["a", "b"],
+                            "Market": ["KOSPI", "KOSDAQ"], "yf_ticker": ["005930.KS", "247540.KQ"]}))
+    import yfinance
+    monkeypatch.setattr(yfinance, "download", lambda tickers, **k: _yahoo_raw(list(tickers), closes))
+    return kr_collector.collect_backfill(start, end, reference=REFERENCE)
+
+
+_SESSIONS = {"2026-09-23": {"005930": 85_000.0, "247540": 120_000.0},
+             "2026-09-28": {"005930": 93_500.0, "247540": 132_000.0}}
+_CHUSEOK = {"2026-09-25": {"005930": 90_000.0, "247540": 126_000.0}}         # 야후가 휴장일에 준 봉
+
+
+def test_backfill_drops_closed_days_before_measuring_the_change(monkeypatch):
+    plain = _collected(monkeypatch, _SESSIONS)
+    out = _collected(monkeypatch, dict(sorted((_SESSIONS | _CHUSEOK).items())))
+    assert set(out["Date"].dt.date) == {date(2026, 9, 28)}
+    assert out["ChangesRatio"].tolist() == pytest.approx([10.0, 10.0])
+    pd.testing.assert_frame_equal(out, plain, check_exact=True)
+    assert out.attrs == plain.attrs
+    assert _collected(monkeypatch, _CHUSEOK).empty, "휴장일 봉만 왔으면 수집한 것이 없다"
+
+
+def test_backfill_keeps_days_the_calendar_cannot_judge(monkeypatch):
+    monkeypatch.setattr(kr_collector.krx_calendar, "session_status", lambda day: ("unknown", ""))
+    out = _collected(monkeypatch, dict(sorted((_SESSIONS | _CHUSEOK).items())))
+    assert set(out["Date"].dt.date) == {date(2026, 9, 25), date(2026, 9, 28)}
+
+
 # ── run_kr_daily 배선: 저장본이 reference 로 넘어가고, 검증된 후보만 저장된다 ─────
 
 @pytest.fixture

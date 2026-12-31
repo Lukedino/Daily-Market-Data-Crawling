@@ -605,10 +605,11 @@ def run_kr_daily(args, today=None):
     # (전년도 기준을 못 받으면 같은 해 기준만 — 오늘 수집을 그 때문에 막지는 않는다).
     # 폴백 유니버스·가격 대조·누락 보완도 같은 이유로 전년도를 함께 본다 — 새해 첫 거래일에는
     # 올해 저장본이 비어 있어, 붙이지 않으면 원천이 실패한 날 폴백할 종목이 하나도 없다.
-    prior_year = pd.DataFrame()
+    prior_year, prior_state = pd.DataFrame(), None
     if len(kr_db.session_counts(reference)) < kr_db.COVERAGE_BASELINE_SESSIONS:
         prev_year = current_year - 1
-        if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
+        prior_state = kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year)
+        if prior_state == "ok":
             prior_year = kr_db.load_year(prev_year)
 
     def with_prior_year(frame):
@@ -768,7 +769,9 @@ def run_kr_daily(args, today=None):
     settle_years = [current_year]
     if today.month == 1:
         prev_year = current_year - 1
-        if kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year) == "ok":
+        if prior_state != "ok":            # 위(1b)에서 이미 받았으면 다시 받지 않는다
+            prior_state = kr_db.ensure_year_baselines([prev_year], download=args.upload_drive).get(prev_year)
+        if prior_state == "ok":
             settle_years.insert(0, prev_year)
     reports = []
     settled, official_error = _settle_official_years(settle_years, reports=reports, fetch=fetch)

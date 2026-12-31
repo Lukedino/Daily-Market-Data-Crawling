@@ -17,6 +17,7 @@ kr-daily 의 1순위 원천(FDR 캐시 최종본)은 2026년 실측에서 공식
 import io
 import json
 import logging
+import shutil
 import sys
 import traceback
 from datetime import date
@@ -762,6 +763,7 @@ class _Portal:
 
 _REAL_TRADING_DAYS = krx_calendar.trading_days
 _REQUESTS_SESSION = kr_official.requests.Session
+_REAL_BASELINES = kr_db.ensure_year_baselines
 
 
 def _weekdays_open(day):
@@ -1503,3 +1505,255 @@ def test_only_the_steps_that_settle_receive_the_key():
         assert "DATA_GO_KR" not in head, "워크플로·잡 전체 env 로 넘기지 않는다"
         holders += [(path.name, step.splitlines()[0]) for step in steps if "secrets.DATA_GO_KR_SERVICE_KEY" in step]
     assert holders == [("kr-backfill.yml", "name: KR Backfill"), ("kr-daily.yml", "name: KR Daily Snapshot")]
+
+
+# Drive 에서 내려받아도 확정 경계·정정 이력이 남는가 (2027-01-01) ──────────────────────
+
+class _Drive:
+    """원격 파일을 그대로 복사해 주는 업로더 대역. 받은 횟수를 센다."""
+
+    def __init__(self, folder):
+        self.folder, self.asked = folder, []
+        folder.mkdir()
+
+    def take(self, year=YEAR):
+        """로컬 파일을 원격으로 옮긴다(로컬에는 없어진다)."""
+        shutil.move(kr_db.local_path(year), self.folder)
+
+    def download(self, remote, name, destination):
+        self.asked.append(name)
+        if not (self.folder / name).exists():
+            raise FileNotFoundError
+        shutil.copy(self.folder / name, destination)
+
+    def download_all_state(self, remote, directory, extensions):
+        for path in self.folder.iterdir():
+            shutil.copy(path, directory)
+        return "ok"
+
+
+def _write(days, through=None, source="FinanceData/marcap", codes=CODES, **values):
+    """days 를 담은 로컬 파일을 새로 만든다. through 가 있으면 그 날까지 확정된 파일이다."""
+    kr_db.local_path(YEAR).unlink(missing_ok=True)
+    kr_db.save_year(pd.concat([_rows(d, codes, **values) for d in days], ignore_index=True), YEAR,
+                    file_metadata=None if through is None else {
+                        kr_official.META_THROUGH: through.date().isoformat().encode(),
+                        kr_official.META_SOURCE: source.encode(), kr_official.META_LOG: b'[{"at":"old"}]'})
+
+
+def _fetch_once(drive):
+    assert kr_db.download_year_state(YEAR, drive) == "ok"
+
+
+def _fetch_everything(drive):
+    assert kr_db.download_all(drive) == "ok"
+
+
+_FETCHES = pytest.mark.parametrize("fetch", [_fetch_once, _fetch_everything])
+
+
+@_FETCHES
+def test_every_download_keeps_the_rows_and_the_metadata(db, tmp_path, fetch):
+    drive = _Drive(tmp_path / "drive")
+    _write(DAYS[:5], DAYS[3])
+    rows, meta = _saved(), kr_db.file_metadata(YEAR)
+    drive.take()
+    for _ in range(3):
+        fetch(drive)
+        pd.testing.assert_frame_equal(_saved(), rows)
+        assert kr_db.file_metadata(YEAR) == meta
+
+
+@_FETCHES
+@pytest.mark.parametrize("local, remote, expected", [(1, 3, 1), (3, 1, 1), (3, None, None), (None, 3, 3), (None, None, None)])
+def test_the_earlier_boundary_wins(db, tmp_path, fetch, local, remote, expected):
+    """겹치는 행은 원격 것을 쓴다 — 원격에 경계가 없으면 로컬 경계로 확정이라 하지 않는다."""
+    def day(i):
+        return None if i is None else DAYS[i]
+    drive = _Drive(tmp_path / "drive")
+    _write(DAYS[:5], day(remote), "remote", close=1002.0)
+    drive.take()
+    _write(DAYS[:5], day(local), "local", close=1001.0)
+    fetch(drive)
+    assert _saved().Close.eq(1002.0).all() and kr_official.official_through(YEAR) == day(expected)
+    if expected is not None:
+        assert _source() == ("local" if local == expected else "remote"), "원천 표시는 그 경계를 올린 쪽"
+        assert kr_db.file_metadata(YEAR)[kr_official.META_LOG] == b'[{"at":"old"}]'
+    else:
+        assert not {kr_official.META_THROUGH, kr_official.META_SOURCE} & set(kr_db.file_metadata(YEAR))
+
+
+@_FETCHES
+@pytest.mark.parametrize("day, expected", [(2, 1), (0, None), (4, 3)])
+def test_local_only_rows_are_never_shown_as_confirmed(db, tmp_path, fetch, day, expected):
+    """원격이 모르는 로컬 행이 확정 구간에 끼면 그 앞에서 경계를 멈춘다. 경계 뒤의 행은 상관없다."""
+    drive = _Drive(tmp_path / "drive")
+    _write(DAYS[:5], DAYS[3])
+    drive.take()
+    _write([DAYS[day]], codes=["999999"])
+    fetch(drive)
+    assert "999999" in set(_saved().Code) and len(_saved()) == 5 * len(CODES) + 1
+    assert kr_official.official_through(YEAR) == (None if expected is None else DAYS[expected])
+
+
+def test_an_unreadable_boundary_is_not_carried_over(db, tmp_path):
+    drive = _Drive(tmp_path / "drive")
+    _write(DAYS[:5], DAYS[3])
+    kr_db.save_year(_rows(DAYS[0]), YEAR, file_metadata={kr_official.META_THROUGH: b"broken"})
+    drive.take()
+    _write(DAYS[:5], DAYS[1])
+    _fetch_once(drive)
+    assert kr_official.official_through(YEAR) is None
+
+
+@pytest.mark.parametrize("key", [KEY, ""])
+@pytest.mark.parametrize("marcap", ["정상", "404"])
+def test_the_first_january_run_keeps_last_years_confirmed_days(january, portal, monkeypatch, tmp_path, key, marcap):
+    """새해 첫 실행을 Drive 다운로드까지 그대로 돌린다. 전년도 파일은 12번째 거래일까지 확정돼 있다.
+
+    고치기 전에는 전년도를 두 번 받으면서 경계가 사라져, marcap 이 없는 날 포털이 확정된 날들을
+    처음부터 다시 물어 덮어썼다.
+    """
+    december, settled = january.december, january.december[11]
+    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", key)
+    frame = kr_db.load_year(YEAR, strict=True)
+    kr_db.local_path(YEAR).unlink()
+    kr_db.save_year(frame, YEAR, file_metadata={kr_official.META_THROUGH: settled.date().isoformat().encode(),
+                                                kr_official.META_SOURCE: b"FinanceData/marcap",
+                                                kr_official.META_LOG: b'[{"at": "old"}]'})
+    drive = _Drive(tmp_path / "drive")
+    drive.take()
+    monkeypatch.setattr(kr_db, "ensure_year_baselines",
+                        lambda years, download=False: _REAL_BASELINES(years, download=download, uploader=drive))
+    _publish(portal, december, close=1012.0)
+    january.run(_same_as_stored(january, december) if marcap == "정상" else _absent)
+    assert drive.asked == [f"marcap-{YEAR + 1}.parquet", f"marcap-{YEAR}.parquet"], "연도마다 한 번만 받는다"
+    saved = kr_db.load_year(YEAR, strict=True)
+    pd.testing.assert_frame_equal(saved[saved.Date <= settled], frame[frame.Date <= settled], check_dtype=False)
+    assert kr_official.official_through(YEAR) == (december[-1] if key else settled)
+    assert json.loads(kr_db.file_metadata(YEAR)[kr_official.META_LOG])[0] == {"at": "old"}
+    if key and marcap == "404":
+        assert portal.asked()[0] == f"{december[12]:%Y%m%d}", "확정된 날은 다시 묻지 않는다"
+        assert saved[saved.Date > settled].Close.eq(1012.0).all()
+
+
+def test_last_year_is_asked_again_when_the_first_attempt_failed(january, monkeypatch):
+    states = iter(["failed", "ok"])
+    asked = []
+
+    def ensure(years, **k):
+        asked.extend(years)
+        return {y: next(states) if y == YEAR else "ok" for y in years}
+    monkeypatch.setattr(kr_db, "ensure_year_baselines", ensure)
+    january.run(_same_as_stored(january, january.december))
+    assert asked.count(YEAR) == 2 and kr_official.official_through(YEAR) == january.december[-1]
+
+
+# marcap 이 중간 거래일을 빠뜨리면 그 앞에서 경계를 멈춘다 (2027-01-01) ────────────────────
+
+@pytest.mark.parametrize("key", [KEY, ""])
+def test_marcap_with_a_missing_day_does_not_confirm_it(portal, monkeypatch, key):
+    monkeypatch.setattr(config, "DATA_GO_KR_SERVICE_KEY", key)
+    _confirm_with_marcap(monkeypatch, DAYS[:2])
+    holed = _official([DAYS[0], DAYS[1], DAYS[3]])
+    _marcap(monkeypatch, holed)
+    report = kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    saved = _saved()
+    assert saved[saved.Date == DAYS[3]].Close.eq(1010.0).all(), "받은 날의 값은 정정한다"
+    assert saved[saved.Date == DAYS[2]].Close.eq(1000.0).all()
+    assert report["official_through"] == kr_official.official_through(YEAR) == DAYS[1]
+    assert kr_official.provisional_sessions(YEAR, settle_from=DAYS[0]) == 3
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["written"] is False, "빠진 채여도 멱등"
+    _marcap(monkeypatch, _official(DAYS[:4]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert kr_official.official_through(YEAR) == DAYS[3] and _saved()[lambda f: f.Date <= DAYS[3]].Close.eq(1010.0).all()
+    _marcap(monkeypatch, holed)                                              # 이미 확정한 날이 원천에서만 빠졌다
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["written"] is False
+    assert kr_official.official_through(YEAR) == DAYS[3] and portal.calls == []
+
+
+@pytest.mark.parametrize("missing, expected", [(0, None), (2, 1)])
+def test_a_missing_day_without_an_earlier_boundary(portal, monkeypatch, missing, expected):
+    _marcap(monkeypatch, _official([d for i, d in enumerate(DAYS[:4]) if i != missing]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert kr_official.official_through(YEAR) == (None if expected is None else DAYS[expected])
+
+
+@pytest.mark.parametrize("closed", ["늦게 지정된 임시공휴일", "달력에 있는 휴장일의 복사 행"])
+def test_a_day_that_was_no_session_does_not_hold_the_boundary(portal, daily, monkeypatch, closed):
+    """달력이 모르는 휴장일은 저장본에도 없다. 달력이 아는 휴장일은 저장본에 복사 행이 있어도 거래일이 아니다."""
+    if closed.startswith("늦게"):
+        kr_db.local_path(YEAR).unlink()
+        kr_db.save_year(pd.concat([_rows(d) for d in DAYS[:5] if d != DAYS[1]]), YEAR)
+    else:
+        monkeypatch.setattr(krx_calendar, "session_status", lambda day: (
+            ("closed", "휴장") if day == DAYS[1].date() else _weekdays_open(day)))
+    monkeypatch.setattr(kr_official, "STALE_AFTER_SESSIONS", 3)
+    _marcap(monkeypatch, _official([DAYS[0], DAYS[2], DAYS[3]]))
+    _daily_run(monkeypatch)                                                  # 멈추면 여기서 kr_official_stale 이 난다
+    assert kr_official.official_through(YEAR) == DAYS[3] and daily.uploads == [[YEAR]]
+
+
+# 공식이 0 으로 준 칸 ──────────────────────────────────────────────────────────────
+
+def _ranked(day, marcaps, codes=CODES[:3], **values):
+    return _rows(day, codes, **values).assign(Marcap=marcaps)
+
+
+_ORDINARY_DTYPES = {
+    **dict.fromkeys(kr_db.SCHEMA_COLS, "object"), **dict.fromkeys(["Stocks", "Rank"], "Int64"),
+    **dict.fromkeys(["Close", "Changes", "ChangesRatio", "Amount", "Open", "High", "Low", "Marcap"], "float64"),
+    "Volume": "int64", "Date": "datetime64[ns]"}
+
+
+@pytest.mark.parametrize("zero", [0.0, float("nan")])
+def test_rank_uses_the_market_cap_that_will_be_stored(db, zero):
+    db.save_year(_ranked(DAYS[0], [200e8, 100e8, 50e8]), YEAR)
+    official = kr_official.validate_official(_ranked(DAYS[0], [zero, 100e8, 50e8], close=1010.0), YEAR)
+    official.loc[0, "Stocks"] = 0
+    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=official)
+    saved = _saved()
+    assert saved.Marcap.tolist() == [200e8, 100e8, 50e8] and saved.Rank.tolist() == [1, 2, 3]
+    assert saved.Stocks.eq(10 ** 6).all() and saved.Close.eq(1010.0).all()
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0], official=official)["written"] is False
+
+
+def test_an_ordinary_settlement_stores_exactly_the_expected_frame(db):
+    """행·값·열·자료형을 통째로 고정한다 — 0 처리나 경계 규칙이 정상 자료를 바꾸면 여기서 걸린다."""
+    db.save_year(pd.concat([_ranked(d, [3e9, 2e9, 1e9]) for d in DAYS[:3]], ignore_index=True), YEAR)
+    official = pd.concat([_ranked(d, [1e9, 2e9, 3e9], close=1010.0, volume=120) for d in DAYS[:2]], ignore_index=True)
+    kr_official.settle_year(YEAR, settle_from=DAYS[0], official=kr_official.validate_official(official, YEAR))
+    settled = official.assign(ChangeCode="3", Rank=pd.array([3, 2, 1] * 2, dtype="Int64"))
+    expected = pd.concat([settled, _ranked(DAYS[2], [3e9, 2e9, 1e9])], ignore_index=True)[kr_db.SCHEMA_COLS]
+    saved = _saved()
+    pd.testing.assert_frame_equal(saved, expected, check_exact=True, check_dtype=False)
+    assert saved.dtypes.astype(str).to_dict() == _ORDINARY_DTYPES
+    assert kr_official.official_through(YEAR) == DAYS[1]
+
+
+def test_a_traded_stock_the_portal_gives_as_untraded_keeps_its_stored_row(portal, caplog):
+    caplog.set_level(logging.INFO)
+    _publish(portal, DAYS[:2], close=1012.0)
+    portal.rows[f"{DAYS[0]:%Y%m%d}"][0].update(trqu="0", trPrc="0", mkp="0", hipr="0", lopr="0")
+    before = _saved()
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    saved = _saved()
+    first = (saved.Date == DAYS[0]) & (saved.Code == CODES[0])
+    kept = kr_db.SCHEMA_COLS[:-2] + ["Date"]                                 # 순위는 그날 전체로 다시 매긴다
+    pd.testing.assert_frame_equal(saved.loc[first, kept], before.loc[first, kept], check_dtype=False)
+    assert saved[(saved.Date <= DAYS[1]) & ~first].Close.eq(1012.0).all()
+    assert kr_official.official_through(YEAR) == DAYS[1]
+    [used] = [r for r in caplog.records if r.msg == "kr_official_fallback_used"]
+    assert used.public_metrics["kr_missing_traded"] == 1
+
+
+def test_a_stock_that_really_did_not_trade_is_still_settled(portal):
+    stored = _saved()
+    stored.loc[stored.Code == CODES[0], ["Volume", "Amount"]] = 0
+    kr_db.local_path(YEAR).unlink()
+    kr_db.save_year(stored, YEAR)
+    _publish(portal, DAYS[:1], close=1012.0)
+    portal.rows[f"{DAYS[0]:%Y%m%d}"][0].update(trqu="0", trPrc="0")
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    row = _saved().iloc[0]
+    assert (row.Code, row.Close, row.Volume) == (CODES[0], 1012.0, 0)
