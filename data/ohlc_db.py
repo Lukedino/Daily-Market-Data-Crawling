@@ -647,6 +647,9 @@ def save_year(df: pd.DataFrame, market: str, year: int,
 
     # 요청 단위 관측 메타는 혼합 연도 파일 전체의 영구 출처 증명이 아니다.
     df.attrs = {}
+    # yfinance 프레임의 열 축 이름("Price")은 parquet 에 남지 않아, 합칠 기존 행이 없는
+    # 새해 첫 저장만 아래 재읽기 대조에서 어긋났다(2027-01-01). 값이 아니므로 지운다.
+    df.columns.name = None
     table = pa.Table.from_pandas(df, preserve_index=False)
     temporary = _temporary_path(path)
     try:
