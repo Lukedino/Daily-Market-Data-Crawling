@@ -107,3 +107,37 @@ def test_kr_few_late_filers_still_empty_is_normal(monkeypatch):
 def test_kr_one_filled_report_is_not_an_outage(monkeypatch):
     assert run_kr(monkeypatch, Dart(filled=CODES[:1]))["failed_count"] == 0
     assert set(db.load_financials_year("kr", 2026)["Ticker"]) == {CODES[0]}
+
+
+@pytest.mark.parametrize("empty,fails", [(5, False), (6, True)])
+def test_us_half_is_the_boundary(monkeypatch, empty, fails):
+    infos = {f"T{i}": {} for i in range(empty)} | {f"OK{i}": {"trailingPE": 9.0} for i in range(12 - empty)}
+    if fails:
+        with pytest.raises(db.FinancialsStateError, match="financials_collection_empty"):
+            run_us(monkeypatch, infos)
+    else:
+        run_us(monkeypatch, infos)
+    assert saved_us() == {f"OK{i}" for i in range(12 - empty)}
+
+
+@pytest.mark.parametrize("asked,fails", [(4, False), (5, True)])
+def test_kr_half_is_the_boundary(monkeypatch, asked, fails):
+    stored = CODES[:len(CODES) - asked]
+    if fails:
+        with pytest.raises(db.FinancialsStateError, match="financials_collection_empty"):
+            run_kr(monkeypatch, Dart(), stored=stored)
+    else:
+        assert run_kr(monkeypatch, Dart(), stored=stored)["failed_count"] == 0
+
+
+def test_new_empty_row_is_refused_but_an_old_stored_one_still_reads(monkeypatch):
+    day = date.today()
+    blank, good = {"Ticker": "OLD", "SnapDate": day}, {"Ticker": "GOOD", "SnapDate": day, "PE": 9.0}
+    with monkeypatch.context() as m:   # 2026 년까지의 저장 방식: 빈 행도 그대로 저장됐다
+        m.setattr(db, "ratio_row_has_value", lambda row: True)
+        db.save_ratios(pd.DataFrame([blank], columns=["Ticker", "SnapDate", "PE"]), "us")
+    with pytest.raises(db.FinancialsStateError, match="financials_collection_empty"):
+        db.save_ratios(pd.DataFrame([good, {**blank, "Ticker": "NEW"}]), "us")
+    assert saved_us() == {"OLD"}
+    db.save_ratios(pd.DataFrame([good]), "us")
+    assert saved_us() == {"OLD", "GOOD"}
