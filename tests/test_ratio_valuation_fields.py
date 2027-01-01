@@ -102,10 +102,10 @@ def test_odd_values_become_missing_and_never_stop_the_save(monkeypatch, bad):
     assert pd.isna(saved.at["ODD", "SnapPriceDate"])
 
 
-def test_empty_response_saves_a_row_with_missing_values(monkeypatch):
-    db.save_ratios(pd.DataFrame([snapshot(monkeypatch, {})]), "us")
-    saved = db.load_ratios_year("us", 2027)
-    assert len(saved) == 1 and saved[ADDED].isna().all().all()
+def test_empty_response_is_not_saved(monkeypatch):
+    with pytest.raises(db.FinancialsStateError, match="financials_collection_empty"):
+        db.save_ratios(pd.DataFrame([snapshot(monkeypatch, INFO), snapshot(monkeypatch, {}, "GONE")]), "us")
+    assert db.load_ratios_year("us", 2027).empty
 
 
 def test_old_rows_keep_values_and_get_missing_new_columns(monkeypatch):
@@ -162,7 +162,8 @@ def test_empty_rerun_on_the_same_day_does_not_erase_values(monkeypatch):
     put_slot()
     first = snapshot(monkeypatch, INFO)
     db.save_ratios(pd.DataFrame([first]), "us")
-    db.save_ratios(pd.DataFrame([snapshot(monkeypatch, {})]), "us")
+    with pytest.raises(db.FinancialsStateError, match="financials_collection_empty"):
+        db.save_ratios(pd.DataFrame([snapshot(monkeypatch, {})]), "us")
     saved = db.load_ratios_year("us", 2027)
     assert len(saved) == 1 and {c: saved.at[0, c] for c in ADDED} == {c: first[c] for c in ADDED}
 
