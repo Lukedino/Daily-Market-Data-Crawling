@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import json
 import logging
 import math
+import sys
 
 import pandas as pd
 import pytest
@@ -265,3 +266,38 @@ def test_daily_run_still_fails_on_other_rebase_errors(monkeypatch):
     monkeypatch.setattr(oc, "rebase_action_tickers", rebase)
     with pytest.raises(db.DriveSyncError):
         entry.run_ohlc_update(SimpleNamespace(dry_run=False, market="us", upload_drive=True))
+
+
+def _yahoo(monkeypatch, bars):
+    """bars: {ticker: [날짜]} — 야후처럼 요청 구간과 무관하게 이 봉을 돌려준다."""
+    days = pd.DatetimeIndex(sorted({pd.Timestamp(d) for stamps in bars.values() for d in stamps}))
+    frames = {t: pd.DataFrame({"Open": 9.9, "High": 9.9, "Low": 9.9, "Close": 9.9, "Volume": 10.,
+                               "Dividends": 0.5, "Stock Splits": 0.},
+                              index=pd.DatetimeIndex(stamps, name="Date")).reindex(days)
+              for t, stamps in bars.items()}
+    raw = pd.concat(frames, axis=1)
+    raw.index.name = "Date"
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=lambda *a, **k: raw))
+    monkeypatch.setattr(oc.time, "sleep", lambda *_: None)
+
+
+def test_fetch_drops_bars_outside_the_requested_range(monkeypatch):
+    """요청 구간에 봉이 없으면 야후는 직전 거래일 봉을 준다(2027-01-01 미국 수집 실패)."""
+    _yahoo(monkeypatch, {"AAA": ["2026-12-31", "2027-01-04", "2027-01-05"], "BBB": ["2026-12-31"]})
+    df, failed = oc.fetch_ohlc_range(["AAA", "BBB"], "2027-01-01", "2027-01-05")
+    assert [(t, str(d)[:10]) for t, d in zip(df.Ticker, df.Date)] == [("AAA", "2027-01-04")], \
+        "시작일 앞과 종료일(제외) 이후는 버린다"
+    assert failed == [], "요청한 구간에 봉이 없는 것은 실패가 아니다"
+    request = df.attrs["ohlc_request"]
+    assert request["actions_complete"] is True and request["action_tickers"] == ["AAA"]
+
+
+def test_rebase_survives_a_year_without_any_session_yet(local, monkeypatch):
+    this_year = YEARS[-1]
+    db.local_path("us", this_year).parent.mkdir(parents=True, exist_ok=True)
+    _frame("AAA", this_year, 10.).iloc[:0].to_parquet(db.local_path("us", this_year), index=False)
+    before = db.local_path("us", this_year).read_bytes()
+    _yahoo(monkeypatch, {"AAA": [f"{this_year - 1}-12-31"]})
+    oc.rebase_action_tickers("us", ["AAA"], start_year=this_year, upload=False)
+    assert db.local_path("us", this_year).read_bytes() == before, "지난해 봉을 올해 파일에 넣지 않는다"
+    assert "us:rebase" not in (_pending(local) or {}), "끝난 목록은 지운다"

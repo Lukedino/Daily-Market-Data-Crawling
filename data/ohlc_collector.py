@@ -776,6 +776,21 @@ def build_symbol_overrides(tickers: list[str], probe_days: int = 7) -> dict[str,
     return overrides
 
 
+def _within_range(frames: list[pd.DataFrame], start: str, end: str) -> list[pd.DataFrame]:
+    """[start, end) 밖의 행을 버리고, 남는 행이 없는 종목은 뺀다. attrs 는 잇는다."""
+    first, stop = pd.Timestamp(start).date(), pd.Timestamp(end).date()
+    kept = []
+    for frame in frames:
+        days = pd.to_datetime(frame["Date"]).dt.date
+        inside = frame[(days >= first) & (days < stop)]
+        if inside.empty:
+            continue
+        inside = inside.reset_index(drop=True)
+        inside.attrs = dict(frame.attrs)    # 불리언 색인은 attrs(배당·분할 관측)를 잃는다.
+        kept.append(inside)
+    return kept
+
+
 def fetch_ohlc_range(
     tickers: list[str],
     start: str,
@@ -906,6 +921,11 @@ def fetch_ohlc_range(
         )
         all_rows.extend(_retry_crypto_missing(missing_crypto, start, end,
                                                already_queried=query_of))
+
+    # 요청 구간에 봉이 없으면 야후는 빈 응답 대신 그 직전 거래일 봉을 준다(2027-01-01 휴장일에
+    # 2027년을 요청하자 46종목 모두 2026-12-31 봉). 그대로 두면 연도 파일에 다른 해 행이 섞여
+    # 저장 전 검사에서 시장 전체가 실패한다 — 요청한 구간의 행만 남긴다.
+    all_rows = _within_range(all_rows, start, end)
 
     recovered = {ticker for frame in all_rows for ticker in frame["Ticker"].unique()}
     failed = sorted(set(failed) - recovered)
