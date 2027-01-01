@@ -416,27 +416,58 @@ def fetch_official_days(days, *, stored: pd.DataFrame, budget: Optional[Budget] 
     return (pd.concat(frames, ignore_index=True) if frames else None), stopped
 
 
-def _fill_from_portal(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *,
-                      settle_from, budget):
-    """marcap 이 없거나 오래됐을 때만 확정 경계 다음 날부터 포털로 받는다. 반환은 위와 같다."""
-    if not config.DATA_GO_KR_SERVICE_KEY.strip() or stored.empty:
-        return None, None
+def _overdue(day, stored: pd.DataFrame) -> bool:
+    """day 뒤로 최신 저장 거래일까지 FALLBACK_AFTER_SESSIONS 를 넘게 지났는가.
+
+    최신 거래일은 모든 연도에서 찾는다. 전년도 파일 안에서만 재면 연말 며칠이 1월 내내 남는다.
+    """
+    latest = max(stored["Date"].max().date(), kr_db.get_last_date() or date.min)
+    later = krx_calendar.trading_days((pd.Timestamp(day) + pd.Timedelta(days=1)).date(), latest)
+    return len(later) > FALLBACK_AFTER_SESSIONS
+
+
+def _days_after_marcap(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *, settle_from):
+    """marcap 이 없거나 오래됐을 때 포털에 물을, 확정 경계 뒤의 거래일. 물을 것이 없으면 빈 목록."""
     if marcap is not None and not marcap.empty:
         # 경계가 아니라 marcap 의 마지막 날로 잰다 — 포털이 경계를 올렸다고 marcap 이 새로워진 것이 아니다.
-        # 최신 거래일은 모든 연도에서 찾는다. 전년도 파일 안에서만 재면 연말 며칠이 1월 내내 남는다.
-        latest = max(stored["Date"].max().date(), kr_db.get_last_date() or date.min)
-        behind = krx_calendar.trading_days((marcap["Date"].max() + pd.Timedelta(days=1)).date(), latest)
-        if len(behind) <= FALLBACK_AFTER_SESSIONS:
-            return None, None
+        if not _overdue(marcap["Date"].max(), stored):
+            return []
     first = max(pd.Timestamp(year, 1, 1), pd.Timestamp(settle_from))
     if confirmed is not None:
         first = max(first, confirmed + pd.Timedelta(days=1))
-    days = krx_calendar.trading_days(first.date(), min(date(year, 12, 31), _today()))
-    if not days:
+    return krx_calendar.trading_days(first.date(), min(date(year, 12, 31), _today()))
+
+
+def _marcap_gaps(year: int, previous, stored: pd.DataFrame, marcap: pd.DataFrame, *, settle_from) -> list:
+    """marcap 이 건너뛴 거래일(저장본에는 있음, 저장된 경계 뒤). 갓 빠진 날은 곧 채워질 수 있어 뺀다."""
+    first = max(pd.Timestamp(year, 1, 1), pd.Timestamp(settle_from))
+    if previous is not None:
+        first = max(first, previous + pd.Timedelta(days=1))
+    missing = set(stored["Date"]) - set(marcap["Date"])
+    return [day for day in krx_calendar.trading_days(first.date(), marcap["Date"].max().date())
+            if pd.Timestamp(day) in missing and _overdue(day, stored)]
+
+
+def _fill_from_portal(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *,
+                      settle_from, budget, previous=None):
+    """marcap 이 없거나 오래됐으면 확정 경계 다음 날부터, 중간을 건너뛰었으면 그날만 포털로 받는다.
+
+    건너뛴 날은 하루씩 따로 묻고, 못 받아도 실패로 올리지 않는다 — 경계가 그 앞에 머물러
+    지연 알림(OfficialStale)이 맡는다. 반환은 위와 같다.
+    """
+    if not config.DATA_GO_KR_SERVICE_KEY.strip() or stored.empty:
+        return None, None
+    gaps = ([] if marcap is None or marcap.empty
+            else _marcap_gaps(year, previous, stored, marcap, settle_from=settle_from))
+    days = _days_after_marcap(year, stored, marcap, confirmed, settle_from=settle_from)
+    if not gaps and not days:
         return None, None
     if marcap is not None:
         plan_settlement(stored, marcap, settle_from=settle_from)     # 거절될 marcap 이면 묻기 전에 실패한다
-    frame, stopped = fetch_official_days(days, stored=stored, budget=budget)
+    filled = [fetch_official_days([day], stored=stored, budget=budget)[0] for day in gaps]
+    later, stopped = fetch_official_days(days, stored=stored, budget=budget) if days else (None, None)
+    filled = [part for part in (*filled, later) if part is not None]
+    frame = pd.concat(filled, ignore_index=True) if filled else None
     missing = pd.DataFrame() if frame is None else _missing_traded(frame, stored)
     logger.warning("kr_official_fallback_used", extra={"public_metrics": {
         "kr_dates": 0 if frame is None else int(frame["Date"].nunique()), "kr_source": "official_datago",
@@ -802,7 +833,8 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
                 drop_dates=(), drop_keys=()) -> dict:
     """저장본 한 연도를 공식값으로 정정한다. 공식 원천이 준 날이 없으면 아무것도 쓰지 않는다.
 
-    marcap 연도 파일이 1순위다. 없거나(404) 오래됐으면 경계 뒤를 포털로 채운다(_fill_from_portal).
+    marcap 연도 파일이 1순위다. 없거나(404) 오래됐으면 경계 뒤를, 중간에 건너뛴 날이 있으면 그날을
+    포털로 채운다(_fill_from_portal).
     포털이 중간에 멈추면 그 앞까지 정정하고 report["stopped"] 에 코드를 남긴다 — 호출자가 알린다.
 
     `config.KR_OFFICIAL_MIN_YEAR` 이전 연도는 건드리지 않는다. 마감 연도(올해가 아닌 해)는
@@ -833,7 +865,8 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     keep = marcap_through is None or (previous is not None and previous > marcap_through
                                       and (by_portal or has_portal))
     through = previous if keep else marcap_through
-    portal, stopped = _fill_from_portal(year, stored, official, through, settle_from=settle_from, budget=budget)
+    portal, stopped = _fill_from_portal(year, stored, official, through, settle_from=settle_from, budget=budget,
+                                        previous=previous)
     if not keep:                      # 포털이 물을 날은 marcap 의 마지막 날 뒤 그대로다
         through = _marcap_boundary(year, previous, stored, official, settle_from=settle_from)
     if official is None and portal is None:
@@ -854,8 +887,12 @@ def settle_year(year: int, *, settle_from, official: Optional[pd.DataFrame] = No
     if portal is not None:
         used = "official_datago" if official is None else "official_marcap_datago"
         official = portal if official is None else pd.concat([official, portal], ignore_index=True)
-        through = _confirmed_through(year, previous, official.loc[
-            official["Date"] >= pd.Timestamp(settle_from), "Date"])
+        if not keep and pd.Timestamp(portal["Date"].max()) <= marcap_through:
+            # 건너뛴 날만 채웠다 — 경계는 marcap 만 쓸 때와 같은 규칙(달력이 모르는 휴장일에 멈추지 않는다)
+            through = _marcap_boundary(year, previous, stored, official, settle_from=settle_from)
+        else:
+            through = _confirmed_through(year, previous, official.loc[
+                official["Date"] >= pd.Timestamp(settle_from), "Date"])
         by_portal |= through != previous
     # marcap 이 경계까지 왔으면(같은 날 포함) 경계는 marcap 의 것이다.
     by_marcap = marcap_through is not None and through is not None and through <= marcap_through
