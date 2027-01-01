@@ -1694,6 +1694,56 @@ def test_a_day_that_was_no_session_does_not_hold_the_boundary(portal, daily, mon
     assert kr_official.official_through(YEAR) == DAYS[3] and daily.uploads == [[YEAR]]
 
 
+# marcap 이 끝내 채우지 않는 중간 거래일은 포털로 채운다 (2027-01-01) ─────────────────────
+
+def test_a_day_marcap_skipped_is_filled_from_the_portal(portal, daily, monkeypatch):
+    monkeypatch.setattr(kr_official, "FALLBACK_AFTER_SESSIONS", 1)
+    _confirm_with_marcap(monkeypatch, DAYS[:1])
+    portal.calls[:] = []
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, _official([DAYS[0], DAYS[2], DAYS[3], DAYS[4]]))
+    report = kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    saved = _saved()
+    assert portal.asked() == [f"{DAYS[1]:%Y%m%d}"], "건너뛴 날만 묻는다"
+    assert saved[saved.Date == DAYS[1]].Close.eq(1012.0).all()
+    assert saved[saved.Date.isin(DAYS[2:5])].Close.eq(1010.0).all()
+    assert kr_official.official_through(YEAR) == DAYS[4] and _source() == "FinanceData/marcap"
+    assert report["source"] == "official_marcap_datago" and report["reconcile"]["extra_dates"] == []
+    before, portal.calls[:] = kr_db.local_path(YEAR).read_bytes(), []
+    assert kr_official.settle_year(YEAR, settle_from=DAYS[0])["written"] is False
+    assert portal.calls == [] and kr_db.local_path(YEAR).read_bytes() == before
+    monkeypatch.setattr(kr_collector, "collect_daily", lambda: _rows(DAYS[1], Close=999.0))
+    kr_main.run_kr_daily(SimpleNamespace(dry_run=False, upload_drive=True), today=DAYS[1].date())
+    assert _saved()[lambda f: f.Date == DAYS[1]].Close.eq(1012.0).all(), "채운 날을 잠정값이 덮지 않는다"
+
+
+def test_a_day_marcap_skipped_recently_is_left_to_marcap(portal, monkeypatch):
+    _publish(portal, DAYS[:5], close=1012.0)
+    _marcap(monkeypatch, _official([DAYS[0], DAYS[1], DAYS[3], DAYS[4]]))    # 뒤로 2거래일뿐
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert portal.calls == [] and kr_official.official_through(YEAR) == DAYS[1]
+
+
+def test_a_skipped_day_the_portal_lacks_keeps_the_boundary_without_failing(portal, monkeypatch):
+    monkeypatch.setattr(kr_official, "FALLBACK_AFTER_SESSIONS", 1)
+    _publish(portal, DAYS[2:5], close=1012.0)
+    _marcap(monkeypatch, _official([DAYS[0], DAYS[2], DAYS[3], DAYS[4]]))
+    report = kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert report["stopped"] is None and kr_official.official_through(YEAR) == DAYS[0]
+    assert _saved()[lambda f: f.Date == DAYS[1]].Close.eq(1000.0).all()
+
+
+def test_an_unknown_holiday_does_not_stop_the_boundary_after_filling(portal, monkeypatch):
+    monkeypatch.setattr(kr_official, "FALLBACK_AFTER_SESSIONS", 1)
+    kr_db.local_path(YEAR).unlink()
+    kr_db.save_year(pd.concat([_rows(d) for d in DAYS[:5] if d != DAYS[1]]), YEAR)
+    _publish(portal, [DAYS[2]], close=1012.0)
+    _marcap(monkeypatch, _official([DAYS[0], DAYS[3], DAYS[4]]))
+    kr_official.settle_year(YEAR, settle_from=DAYS[0])
+    assert portal.asked() == [f"{DAYS[2]:%Y%m%d}"]
+    assert kr_official.official_through(YEAR) == DAYS[4]
+
+
 # 공식이 0 으로 준 칸 ──────────────────────────────────────────────────────────────
 
 def _ranked(day, marcaps, codes=CODES[:3], **values):
