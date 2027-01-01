@@ -416,14 +416,21 @@ def fetch_official_days(days, *, stored: pd.DataFrame, budget: Optional[Budget] 
     return (pd.concat(frames, ignore_index=True) if frames else None), stopped
 
 
+def _overdue(day, stored: pd.DataFrame) -> bool:
+    """day 뒤로 최신 저장 거래일까지 FALLBACK_AFTER_SESSIONS 를 넘게 지났는가.
+
+    최신 거래일은 모든 연도에서 찾는다. 전년도 파일 안에서만 재면 연말 며칠이 1월 내내 남는다.
+    """
+    latest = max(stored["Date"].max().date(), kr_db.get_last_date() or date.min)
+    later = krx_calendar.trading_days((pd.Timestamp(day) + pd.Timedelta(days=1)).date(), latest)
+    return len(later) > FALLBACK_AFTER_SESSIONS
+
+
 def _days_after_marcap(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *, settle_from):
     """marcap 이 없거나 오래됐을 때 포털에 물을, 확정 경계 뒤의 거래일. 물을 것이 없으면 빈 목록."""
     if marcap is not None and not marcap.empty:
         # 경계가 아니라 marcap 의 마지막 날로 잰다 — 포털이 경계를 올렸다고 marcap 이 새로워진 것이 아니다.
-        # 최신 거래일은 모든 연도에서 찾는다. 전년도 파일 안에서만 재면 연말 며칠이 1월 내내 남는다.
-        latest = max(stored["Date"].max().date(), kr_db.get_last_date() or date.min)
-        behind = krx_calendar.trading_days((marcap["Date"].max() + pd.Timedelta(days=1)).date(), latest)
-        if len(behind) <= FALLBACK_AFTER_SESSIONS:
+        if not _overdue(marcap["Date"].max(), stored):
             return []
     first = max(pd.Timestamp(year, 1, 1), pd.Timestamp(settle_from))
     if confirmed is not None:
@@ -433,13 +440,12 @@ def _days_after_marcap(year: int, stored: pd.DataFrame, marcap: Optional[pd.Data
 
 def _marcap_gaps(year: int, previous, stored: pd.DataFrame, marcap: pd.DataFrame, *, settle_from) -> list:
     """marcap 이 건너뛴 거래일(저장본에는 있음, 저장된 경계 뒤). 갓 빠진 날은 곧 채워질 수 있어 뺀다."""
-    last = pd.Timestamp(marcap["Date"].max())
     first = max(pd.Timestamp(year, 1, 1), pd.Timestamp(settle_from))
     if previous is not None:
         first = max(first, previous + pd.Timedelta(days=1))
-    days = krx_calendar.trading_days(first.date(), last.date())
     missing = set(stored["Date"]) - set(marcap["Date"])
-    return [day for day in days[:max(len(days) - FALLBACK_AFTER_SESSIONS, 0)] if pd.Timestamp(day) in missing]
+    return [day for day in krx_calendar.trading_days(first.date(), marcap["Date"].max().date())
+            if pd.Timestamp(day) in missing and _overdue(day, stored)]
 
 
 def _fill_from_portal(year: int, stored: pd.DataFrame, marcap: Optional[pd.DataFrame], confirmed, *,
