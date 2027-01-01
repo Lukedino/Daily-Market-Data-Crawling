@@ -290,6 +290,7 @@ def collect_us_financials(
     fin_rows:   list[pd.DataFrame] = []
     ratio_rows: list[dict] = []
     failed: list[str] = []
+    ratio_failed: list[str] = []
     published = {"financials": set(), "ratios": set()}
 
     def _flush():
@@ -324,9 +325,14 @@ def collect_us_financials(
         # ── 재무비율 스냅샷 ───────────────────────────────────────────────
         try:
             ratio_dict = _fetch_ratios_snapshot(ticker, snap_date)
-            ratio_rows.append(ratio_dict)
+            # 조회 실패는 값이 전부 빈 dict 로 온다 — 빈 행은 저장하지 않고 실패로 센다.
+            if financials_db.ratio_row_has_value(ratio_dict):
+                ratio_rows.append(ratio_dict)
+            else:
+                ratio_failed.append(ticker)
         except Exception as e:
             logger.warning("[FinancialsCollector] ratios_fetch_failed (%s)", type(e).__name__)
+            ratio_failed.append(ticker)
 
         time.sleep(0.5)
 
@@ -351,6 +357,13 @@ def collect_us_financials(
         f"[FinancialsCollector] US 재무 데이터 수집 완료: "
         f"{len(tickers) - len(failed)}/{len(tickers)}종목 성공"
     )
+    if ratio_failed:
+        logger.warning("financials_ratios_empty", extra={"public_metrics": {
+            "ratios_empty": len(ratio_failed), "ratios_requested": len(tickers)}})
+    # 상장폐지 등으로 몇 종목이 비는 것은 정상이다(2026-12-30 실측에서 주식 75 중 74 에 가격이 있었다). 절반 이상이면
+    # 원천 장애로 보고, 받은 것은 저장·게시한 뒤 실패로 끝낸다.
+    if ratio_failed and len(ratio_failed) >= len(tickers) * 0.5:
+        raise financials_db.FinancialsStateError("financials_collection_empty")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

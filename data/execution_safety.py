@@ -62,7 +62,7 @@ _SOURCES = {
 _EVENTS = {"operation_failed", "writer_busy", "external_output_suppressed",
            "collection_started", "collection_completed", "dry_run", "status_requested",
            "collection_incomplete_tolerated", "session_unverified_tolerated",
-           "market_failed", "cursor_held_for_sparse_session",
+           "market_failed", "financials_ratios_empty", "cursor_held_for_sparse_session",
            "sparse_session_abandoned", "sparse_session_excluded",
            "price_basis_mismatch_tolerated", "price_basis_checked",
            "kr_market_closed", "kr_calendar_unavailable", "kr_source_fallback_attempted",
@@ -215,6 +215,9 @@ _PUBLIC_METRICS = (
     ("kr_missing_traded", _metric_count),
     # 시장별로 도는 작업(OHLC·재무)에서 실패한 시장.
     ("failed_market", _metric_failed_market),
+    # US 비율이 통째로 빈 종목 수(2027-01-01). 종목명은 싣지 않는다.
+    ("ratios_empty", _metric_count),
+    ("ratios_requested", _metric_count),
     # 가격 기준 대조(2026-11-09 crypto price_basis_mismatch 진단). 종목명은 크립토만.
     ("basis_market", _metric_market),
     ("basis_compared", _metric_count),

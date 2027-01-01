@@ -351,6 +351,8 @@ def collect_kr_financials(top_n: int = 1000, upload: bool = True,
         logger.info(f"[KrFinancials] {y}년 목표 분기 {sorted(targets[y]) or '없음'} (공시 기한 기준 {snap})")
     rows: list[dict] = []
     failed: list[str] = []
+    asked: set[str] = set()   # DART 에 물어본 종목
+    collected = 0             # 값이 있어 저장한 분기 수
     published = set()
     codes = list(universe["Code"])
     if dart is None and any(required_reports(
@@ -382,6 +384,7 @@ def collect_kr_financials(top_n: int = 1000, upload: bool = True,
                 need_reports = required_reports(have, targets[y])
                 if not need_reports:
                     continue
+                asked.add(code)
                 cums = {}
                 for rk in sorted(need_reports):
                     df_r = _fetch_report(dart, code, y, REPORT_CODES[rk])
@@ -402,6 +405,7 @@ def collect_kr_financials(top_n: int = 1000, upload: bool = True,
                         "DilutedEPS": compute_eps(vals["NetIncome"], stocks_map.get(code)),
                         "SnapDate": snap,
                     })
+                    collected += 1
         except Exception as e:
             logger.warning("[KrFinancials] financials_fetch_failed (%s)", type(e).__name__)
             failed.append(code)
@@ -426,5 +430,9 @@ def collect_kr_financials(top_n: int = 1000, upload: bool = True,
             f"[KrFinancials] 실패율 과다({len(failed)}/{len(codes)}) — "
             f"수집 파이프라인 자체 결함 가능성. 워크플로우를 실패로 종료한다"
         )
+    # OpenDartReader 는 한도 초과·키 오류에도 예외 없이 빈 표를 준다. 유니버스 절반 이상을 물었는데
+    # 한 분기도 못 받았으면 장애다. 새 분기가 없는 달에 늦은 몇 종목만 묻고 비는 것은 정상이다.
+    if not collected and asked and len(asked) >= len(codes) * 0.5:
+        raise financials_db.FinancialsStateError("financials_collection_empty")
     return {"source_date": universe.attrs["source_date"].isoformat(),
             "valid_count": len(codes), "failed_count": len(failed)}
